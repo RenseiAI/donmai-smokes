@@ -80,6 +80,7 @@ each result line in your report.
 - `harness/help_parser.go` — `ParseHelpSubcommands`: parse Cobra `--help` Available Commands.
 - `harness/errors.go` — `WrapStep`/`StepError` step-context wrapping + `IsUnknownSubcommand`.
 - `harness/opencode_install.go` — `EnsureOpenCodeBinary`: resolves/installs the pinned opencode CLI (npm, isolated prefix) for the step18 opencode harness lane.
+- `testdata/fake-agy/` — a scripted stand-in for the Antigravity program (ACP over stdin/stdout plus the documented `-p "/usage"` form). Built and installed as `agy` by `installFakeAgy`; `step59_antigravity_fake_agent_test.go` pins each case on the wire, `step59_antigravity_harness_test.go` drives it through `donmai agent run`. Never run the real program from a smoke.
 - `setup_live_daemon_test.go` — shared `setupLiveDaemon`; new live-daemon steps reuse it.
 
 ## Iron rules

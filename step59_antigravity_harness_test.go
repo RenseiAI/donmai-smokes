@@ -1,0 +1,460 @@
+package smokes
+
+// step59_antigravity_harness_test.go — Antigravity harness smoke lane, run
+// against the scripted stand-in in testdata/fake-agy (proven on its own in
+// step59_antigravity_fake_agent_test.go). No Google account, no network and
+// no real program are involved: the lane builds the runner from the sibling
+// source, installs the stand-in under the name `agy` in a directory of its
+// own on the child PATH, and drives `donmai agent run` as a black box.
+//
+// # Which runner
+//
+// Like every other harness lane here, the runner is built from the sibling
+// donmai checkout (harness.RequireDonmaiBinary), not taken from the released
+// version pinned in go.mod. The lane runs only when that checkout registers
+// the Antigravity provider in `donmai agent run`; a checkout without it
+// DECLINES (recorded in the liveness ledger, never a silent pass). Declining
+// is the honest state until the runner exposes the adapter in the shipped
+// binary.
+//
+// # What it asserts today, and what waits
+//
+// The adapter drives one Headless turn: spawn, prompt, streamed updates,
+// cancel on stop, one terminal event, typed quota and suspension conditions,
+// sign-in required, and permission requests refused below the bypass level.
+// Those are asserted here. Steering, resume and usage reading are not in the
+// runner yet; each has a named test that declines with the one capability it
+// waits for, and turns on by removing that decline.
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+
+	afh "github.com/RenseiAI/donmai-smokes/harness"
+)
+
+// antigravityRegistrationMarker is the import path that appears in the
+// runner's `agent run` provider list once the adapter is reachable from the
+// shipped binary.
+const antigravityRegistrationMarker = "provider/harness/antigravity"
+
+// antigravityStageBudgetSeconds bounds each session: the stand-in answers at
+// once, so a session that outlives this has hung.
+const antigravityStageBudgetSeconds = 60
+
+// antigravityRunResult is the slice of the agent-run Result JSON this lane
+// asserts on.
+type antigravityRunResult struct {
+	Status      string `json:"status"`
+	Error       string `json:"error"`
+	FailureMode string `json:"failureMode"`
+	WorkResult  string `json:"workResult"`
+}
+
+type antigravityFixture struct {
+	donmaiBinary string
+	daemonSrv    *httptest.Server
+	sessionID    string
+	wtParent     string
+	home         string
+	fakeBinDir   string
+	agy          fakeAgyDir
+
+	statusMu sync.Mutex
+	statuses [][]byte
+}
+
+// setupAntigravityFixture locates the runner source, declines when it does
+// not register the adapter, builds the runner, installs the stand-in with the
+// given scripted case, and stands up the daemon-control fixture.
+func setupAntigravityFixture(t *testing.T, name, script string) *antigravityFixture {
+	t.Helper()
+
+	afh.SkipIfShort(t, "end-to-end agent-run smoke")
+	afh.SkipIfKnob(t, afh.SkipLiveDaemonEnv, "operator opted out of live-process smokes")
+	afh.SkipIfToolMissing(t, "git", "the bare fixture repo this smoke clones is created with git")
+
+	// Locate first, probe second, build third (AGENTS.md).
+	srcDir := afh.RequireDonmaiSourceAt(t, inFlightSourceDir())
+	registration, err := os.ReadFile(filepath.Join(srcDir, "afcli", "agent_run.go")) //nolint:gosec // G304: the located checkout.
+	if err != nil {
+		t.Fatalf("read the runner's agent-run provider list at %s: %v", srcDir, err)
+	}
+	if !strings.Contains(string(registration), antigravityRegistrationMarker) {
+		afh.DeclineLive(t, "donmai checkout at %q does not register the Antigravity provider in "+
+			"`agent run` (afcli/agent_run.go lacks %s) — point %s at a checkout that does",
+			srcDir, antigravityRegistrationMarker, inFlightSourceDirEnv)
+	}
+
+	donmaiBinary, _ := afh.RequireDonmaiBinary(t, afh.LiveBinaryOptions{
+		SourceDir:  srcDir,
+		OutputPath: filepath.Join(t.TempDir(), "donmai"),
+	})
+
+	agy := installFakeAgy(t, script)
+	sessionRepo := afh.MakeBareFixtureRepo(t, "antigravity-harness-repo-"+name)
+	sessionID := "smoke-antigravity-" + name
+
+	f := &antigravityFixture{agy: agy}
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodPost && r.URL.Path == "/api/sessions/"+sessionID+"/status" {
+			f.recordStatus(r)
+		}
+		if r.Method == http.MethodGet && r.URL.Path == "/api/daemon/sessions/"+sessionID {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"sessionId":       sessionID,
+				"issueIdentifier": "SMOKE-ANTIGRAVITY",
+				"title":           "antigravity harness smoke",
+				"body":            "Run the tests and report. Do not change any file.",
+				"workType":        "development",
+				"repository":      sessionRepo,
+				"ref":             "main",
+				"branch":          "agent/" + sessionID,
+				"workerId":        "smoke-worker",
+				"authToken":       "smoke-token",
+				"platformUrl":     srv.URL,
+				"resolvedProfile": map[string]any{"provider": "antigravity", "model": "fake-model"},
+				"stageBudget":     map[string]any{"maxDurationSeconds": antigravityStageBudgetSeconds},
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "refreshed": true})
+	}))
+	t.Cleanup(srv.Close)
+
+	fakeBinDir := t.TempDir()
+	writeBackstopGhShimStep20(t, fakeBinDir)
+
+	f.donmaiBinary = donmaiBinary
+	f.daemonSrv = srv
+	f.sessionID = sessionID
+	f.wtParent = t.TempDir()
+	f.home = removableTempDir(t)
+	f.fakeBinDir = fakeBinDir
+	return f
+}
+
+func (f *antigravityFixture) recordStatus(r *http.Request) {
+	var body json.RawMessage
+	if json.NewDecoder(r.Body).Decode(&body) != nil {
+		return
+	}
+	var status struct {
+		Status string `json:"status"`
+	}
+	if json.Unmarshal(body, &status) != nil || status.Status == "running" {
+		return
+	}
+	f.statusMu.Lock()
+	f.statuses = append(f.statuses, body)
+	f.statusMu.Unlock()
+}
+
+// command builds the runner invocation. The program is found the way a
+// person's install is: `agy` on an absolute PATH directory. No variable that
+// the adapter refuses (home, configuration location, injection, remote-shell
+// markers, program-prefixed names) is set for the session; HOME and the
+// configuration location here belong to the runner's own process, which is
+// where the adapter reads them from.
+func (f *antigravityFixture) command(ctx context.Context) *exec.Cmd {
+	cmd := exec.CommandContext(
+		ctx, f.donmaiBinary, //nolint:gosec // binary + flags are test-controlled.
+		"agent", "run",
+		"--session-id", f.sessionID,
+		"--daemon-url", f.daemonSrv.URL,
+		"--worktree-dir", f.wtParent,
+	)
+	path := []string{f.fakeBinDir, f.agy.dir, "/usr/bin", "/bin", "/usr/sbin", "/sbin"}
+	cmd.Env = []string{
+		"PATH=" + strings.Join(path, string(os.PathListSeparator)),
+		"DONMAI_STATE_HOME=" + f.home,
+		"NO_COLOR=1",
+	}
+	return cmd
+}
+
+func (f *antigravityFixture) run(t *testing.T, ctx context.Context) (res antigravityRunResult, stdout, stderr string) {
+	t.Helper()
+	cmd := f.command(ctx)
+	var out, errBuf strings.Builder
+	cmd.Stdout = &out
+	cmd.Stderr = &errBuf
+	_ = cmd.Run() // a refused or failed session exits non-zero; the Result JSON says why.
+	stdout, stderr = out.String(), errBuf.String()
+	if detail := afh.ExplainAdaptationDenial(stdout + stderr); detail != "" {
+		t.Fatalf("the session was denied before spawn, so the program was never reached.\n\n%s\n"+
+			"--- stdout ---\n%s\n--- stderr ---\n%s", detail, stdout, stderr)
+	}
+	if err := afh.JSONUnmarshal(stdout, &res); err != nil {
+		t.Fatalf("decode agent-run Result JSON: %v\n--- stdout ---\n%s\n--- stderr ---\n%s", err, stdout, stderr)
+	}
+	return res, stdout, stderr
+}
+
+// assertAdapterLaunchShape checks what the adapter did at the process edge,
+// from the stand-in's own record: the documented subcommand and log flag
+// only, no sign-in or storage flag, no bypass flag below the bypass level,
+// no variable the adapter must never add, and an honest client identity.
+func assertAdapterLaunchShape(t *testing.T, r fakeAgyReport) {
+	t.Helper()
+	if len(r.Argv) == 0 || r.Argv[0] != "acp" {
+		t.Errorf("program argv = %v; want the acp subcommand first", r.Argv)
+	}
+	for _, arg := range r.Argv {
+		switch arg {
+		case "--login", "--gemini-dir", "--app-data-dir", "--dangerously-skip-permissions":
+			t.Errorf("program argv carries %s below the bypass level: %v", arg, r.Argv)
+		}
+	}
+	for name, present := range r.Env {
+		if present && (name == "SSH_CONNECTION" || name == "SSH_CLIENT" || name == "GEMINI_HOME") {
+			t.Errorf("the program's environment gained %s", name)
+		}
+	}
+	if len(r.AgyEnv) != 0 {
+		t.Errorf("the program's environment carries program-prefixed variables: %v", r.AgyEnv)
+	}
+	for _, name := range []string{"GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS"} {
+		if r.Env[name] {
+			t.Errorf("the program's environment carries the key variable %s", name)
+		}
+	}
+	name := strings.ToLower(r.ClientInfo["name"])
+	if name == "" {
+		t.Errorf("initialize carried no client name: %v", r.ClientInfo)
+	}
+	for _, other := range []string{"zed", "agy", "antigravity", "gemini", "gemini-cli", "vscode", "cursor"} {
+		if name == other {
+			t.Errorf("initialize presented another product's name %q", name)
+		}
+	}
+}
+
+// processGone reports whether pid no longer names a running process.
+func processGone(pid int) bool {
+	return pid <= 0 || syscall.Kill(pid, 0) != nil
+}
+
+// waitProcessGone polls until pid is gone or the wait ends.
+func waitProcessGone(pid int, within time.Duration) bool {
+	deadline := time.Now().Add(within)
+	for time.Now().Before(deadline) {
+		if processGone(pid) {
+			return true
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	return processGone(pid)
+}
+
+// TestAntigravityHarnessSmoke_StubAgent_CompletedTurn drives one whole turn:
+// spawn the program, prompt it, read its streamed updates through to the one
+// terminal result, with a permission request in the middle that the session
+// refuses (it runs below the bypass level), then teardown.
+func TestAntigravityHarnessSmoke_StubAgent_CompletedTurn(t *testing.T) {
+	f := setupAntigravityFixture(t, "completedturn", "turn")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
+	defer cancel()
+	res, stdout, stderr := f.run(t, ctx)
+
+	if res.Status != "completed" {
+		t.Fatalf("status = %q (failureMode=%q error=%q); want completed\n--- stdout ---\n%s\n--- stderr ---\n%s",
+			res.Status, res.FailureMode, res.Error, stdout, stderr)
+	}
+
+	r := f.agy.report(t)
+	// Spawn and prompt: the protocol conversation ran in order, once.
+	if got := strings.Join(r.Methods, ","); got != "initialize,session/new,session/prompt" {
+		t.Errorf("protocol methods = %s; want initialize,session/new,session/prompt", got)
+	}
+	if len(r.Prompts) != 1 || !strings.Contains(r.Prompts[0], "Run the tests and report") {
+		t.Errorf("prompts the program received = %q; want the session prompt once", r.Prompts)
+	}
+	// Permission denial: below the bypass level the request is refused,
+	// never allowed.
+	if len(r.Permission) != 1 {
+		t.Fatalf("permission answers the program saw = %v; want exactly one", r.Permission)
+	}
+	if r.Permission[0] == "allow" {
+		t.Errorf("the permission request was allowed below the bypass level")
+	}
+	assertAdapterLaunchShape(t, r)
+	// Teardown: the program exits with its session; nothing is left running.
+	if !waitProcessGone(r.PID, 10*time.Second) {
+		t.Errorf("the program (pid %d) is still running after the session ended", r.PID)
+	}
+	// The program's own working directory was the session worktree, not the
+	// directory holding the program.
+	if r.Cwd == "" || strings.HasPrefix(r.Cwd, f.agy.dir) {
+		t.Errorf("program working directory = %q; want the session worktree outside %s", r.Cwd, f.agy.dir)
+	}
+}
+
+// TestAntigravityHarnessSmoke_StubAgent_Teardown stops the runner mid-turn and
+// asserts the program was told to cancel and does not outlive the session.
+func TestAntigravityHarnessSmoke_StubAgent_Teardown(t *testing.T) {
+	f := setupAntigravityFixture(t, "teardown", "cancel")
+
+	cmd := f.command(context.Background())
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start donmai agent run: %v", err)
+	}
+	// Wait until the program is mid-turn (it has seen the prompt).
+	deadline := time.Now().Add(2 * time.Minute)
+	var pid int
+	for time.Now().Before(deadline) {
+		if b, err := os.ReadFile(filepath.Join(f.agy.dir, "fake-agy.report")); err == nil { //nolint:gosec // G304: the test's own directory.
+			var r fakeAgyReport
+			if json.Unmarshal(b, &r) == nil && len(r.Prompts) > 0 {
+				pid = r.PID
+				break
+			}
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	if pid == 0 {
+		_ = cmd.Process.Kill()
+		t.Fatal("the program never received the prompt within 2m")
+	}
+	if err := cmd.Process.Signal(os.Interrupt); err != nil {
+		t.Fatalf("signal donmai agent run: %v", err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	select {
+	case <-done:
+	case <-time.After(60 * time.Second):
+		_ = cmd.Process.Kill()
+		t.Fatal("donmai agent run did not exit within 60s of SIGINT (mid-turn teardown hung)")
+	}
+	if !waitProcessGone(pid, 15*time.Second) {
+		t.Errorf("the program (pid %d) is still running after teardown", pid)
+	}
+	if r := f.agy.report(t); r.Cancels < 1 {
+		t.Errorf("the program saw %d session/cancel; want at least one before teardown", r.Cancels)
+	}
+}
+
+// TestAntigravityHarnessSmoke_StubAgent_Refusals asserts each refusal ends the
+// session with no completed work, names its kind, and is never retried.
+func TestAntigravityHarnessSmoke_StubAgent_Refusals(t *testing.T) {
+	cases := []struct {
+		name   string
+		script string
+		// wantKind is the phrase the failure report must carry.
+		wantKind string
+		// noAuthenticate asserts the program was never asked to sign in.
+		noAuthenticate bool
+	}{
+		{name: "sign-in required", script: "auth", wantKind: "host_login_missing", noAuthenticate: true},
+		{name: "quota notice", script: "quota", wantKind: "usage limit"},
+		{name: "quota error", script: "quota-error", wantKind: "usage limit"},
+		{name: "suspension notice", script: "suspended", wantKind: "suspended"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := setupAntigravityFixture(t, strings.ReplaceAll(tc.script, "-", ""), tc.script)
+			ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
+			defer cancel()
+			res, stdout, stderr := f.run(t, ctx)
+
+			if res.Status == "completed" {
+				t.Fatalf("a %s ended as completed\n--- stdout ---\n%s", tc.name, stdout)
+			}
+			report := strings.ToLower(res.Error + " " + res.FailureMode + " " + stdout + " " + stderr)
+			if !strings.Contains(report, tc.wantKind) {
+				t.Errorf("the failure report never names %q\nstatus=%q failureMode=%q error=%q\n--- stderr ---\n%s",
+					tc.wantKind, res.Status, res.FailureMode, res.Error, stderr)
+			}
+			t.Logf("%s: status=%q failureMode=%q error=%q", tc.name, res.Status, res.FailureMode, res.Error)
+			r := f.agy.report(t)
+			if len(r.Prompts) > 1 {
+				t.Errorf("the program received %d prompts; a refusal must not be retried", len(r.Prompts))
+			}
+			if tc.noAuthenticate && len(r.Authenticate) != 0 {
+				t.Errorf("the session called authenticate %v for a personal sign-in; it must never", r.Authenticate)
+			}
+			if strings.Contains(stdout+stderr, "--login") {
+				t.Errorf("the output points at a login flag")
+			}
+			if !waitProcessGone(r.PID, 10*time.Second) {
+				t.Errorf("the program (pid %d) is still running after the refusal", r.PID)
+			}
+		})
+	}
+}
+
+// The cases below need runner capabilities that are not built yet. Each
+// declines (recorded in the liveness ledger) naming the one capability it
+// waits for; removing the decline turns the case on.
+
+// TestAntigravityHarnessSmoke_StubAgent_Steer sends a second prompt during a
+// turn and expects the program to answer it within the same turn.
+func TestAntigravityHarnessSmoke_StubAgent_Steer(t *testing.T) {
+	afh.DeclineLive(t, "waits for message injection (steering) in the Antigravity adapter and a way to deliver it during an `agent run` turn")
+	f := setupAntigravityFixture(t, "steer", "steer")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
+	defer cancel()
+	res, stdout, stderr := f.run(t, ctx)
+	if res.Status != "completed" {
+		t.Fatalf("status = %q; want completed\n--- stdout ---\n%s\n--- stderr ---\n%s", res.Status, stdout, stderr)
+	}
+	r := f.agy.report(t)
+	if len(r.Prompts) != 2 {
+		t.Fatalf("prompts the program received = %q; want the session prompt and one steering prompt", r.Prompts)
+	}
+}
+
+// TestAntigravityHarnessSmoke_StubAgent_Resume starts a second session from
+// the first one's stored program session id and expects a load, not a new
+// session.
+func TestAntigravityHarnessSmoke_StubAgent_Resume(t *testing.T) {
+	afh.DeclineLive(t, "waits for session resume in the Antigravity adapter (it declares no resume yet)")
+	f := setupAntigravityFixture(t, "resume", "resume")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
+	defer cancel()
+	res, stdout, stderr := f.run(t, ctx)
+	if res.Status != "completed" {
+		t.Fatalf("status = %q; want completed\n--- stdout ---\n%s\n--- stderr ---\n%s", res.Status, stdout, stderr)
+	}
+	r := f.agy.report(t)
+	if got := strings.Join(r.Methods, ","); got != "initialize,session/load,session/prompt" {
+		t.Fatalf("protocol methods = %s; want initialize,session/load,session/prompt", got)
+	}
+}
+
+// TestAntigravityHarnessSmoke_StubAgent_UsageReading expects the runner to
+// read usage with exactly the documented command form, and to treat output it
+// does not recognize as unknown rather than zero.
+func TestAntigravityHarnessSmoke_StubAgent_UsageReading(t *testing.T) {
+	for _, script := range []string{"usage-valid", "usage-garbage"} {
+		t.Run(script, func(t *testing.T) {
+			afh.DeclineLive(t, "waits for usage reading in the Antigravity adapter (the documented usage command form)")
+			f := setupAntigravityFixture(t, script, script)
+
+			ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
+			defer cancel()
+			f.run(t, ctx)
+			r := f.agy.report(t)
+			want := []string{"-p", "/usage", "--output-format", "json"}
+			if strings.Join(r.Argv, " ") != strings.Join(want, " ") {
+				t.Fatalf("program argv = %q; want exactly the documented usage form %q", r.Argv, want)
+			}
+		})
+	}
+}
