@@ -187,7 +187,8 @@ jobs:
         working-directory: donmai-smokes
         run: |
           set -o pipefail
-          GOWORK=off go test -race -v ./... -timeout 18m 2>&1 | tee "${RUNNER_TEMP}/gotest.log"
+          # TEMPORARY (revert): only the host-watch layout smoke, 20 times in a row.
+          GOWORK=off go test -race -v -run '^TestHostWatchLayoutFromCompiledCLI$' -count=20 . -timeout 18m 2>&1 | tee "${RUNNER_TEMP}/gotest.log"
 
       # Skip-count visibility. `go test` exits 0 whether a
       # test PASSED or SKIPPED, so coverage can silently drain away one skip
@@ -238,6 +239,7 @@ jobs:
       # fix removes — or never reported PASS, fail the job even though `go test`
       # exited 0. A deliberately-broken sibling checkout thus reds this repo.
       - name: Guard — daemon-lifecycle smoke must actually execute
+        if: false # TEMPORARY (revert): the repeat run executes one test only
         working-directory: donmai-smokes
         run: |
           LOG="${RUNNER_TEMP}/gotest.log"
@@ -263,6 +265,7 @@ jobs:
       # 2026-08-13, ubuntu+macos both green in ~15-24s each) — this step
       # exists so that changes ever regressing.
       - name: Guard — pi harness real-binary lane must actually execute
+        if: false # TEMPORARY (revert): the repeat run executes one test only
         working-directory: donmai-smokes
         run: |
           LOG="${RUNNER_TEMP}/gotest.log"
