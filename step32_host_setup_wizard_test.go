@@ -355,6 +355,8 @@ func TestHostSetupWizardGuidance(t *testing.T) {
 		t.Errorf("real setup omitted native version/login probes: version=%d login=%d", versionProbes, loginProbes)
 	}
 	transcript := strings.ReplaceAll(output.snapshot(), "\r", "")
+	// TEMPORARY (revert): count setup's retry warnings for the repeat run.
+	t.Logf("TEMPORARY native check retries: %d", strings.Count(transcript, "retrying once"))
 	if strings.Contains(string(data), profileFixtureToken) || strings.Contains(transcript, profileFixtureToken) {
 		t.Error("synthetic GitHub source credential leaked to config or setup output")
 	}
