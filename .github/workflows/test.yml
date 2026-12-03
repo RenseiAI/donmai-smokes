@@ -36,7 +36,7 @@ jobs:
     # Was 15 while the live-daemon steps SKIPPED on hosted runners (missing
     # sibling). They now actually execute — cold donmai build (~60-90s) + a
     # foreground daemon per live step under -race — so the budget is raised.
-    timeout-minutes: 25
+    timeout-minutes: 75 # TEMPORARY (revert): 20 repeats of one test
     strategy:
       fail-fast: false
       matrix:
@@ -59,7 +59,7 @@ jobs:
         uses: actions/checkout@v7
         with:
           repository: RenseiAI/donmai
-          ref: main
+          ref: setup-profile-probe-timeout # TEMPORARY (revert): product branch under test
           fetch-depth: 1
           path: donmai
 
@@ -178,6 +178,43 @@ jobs:
         working-directory: donmai-smokes
         run: go vet ./...
 
+      # TEMPORARY (revert): runner timings that the wizard's native checks
+      # depend on: first and later exec of a freshly built copy of the
+      # step32 fixture, and the process listing the checks run repeatedly.
+      - name: TEMPORARY probe timing diagnostic
+        if: runner.os == 'macOS'
+        continue-on-error: true
+        working-directory: donmai-smokes
+        run: |
+          set -u
+          diag="${RUNNER_TEMP}/probe-diag"
+          mkdir -p "$diag/src"
+          awk '/profileVendorSource = `/{f=1;sub(/.*profileVendorSource = `/,"");print;next} f&&/^`$/{exit} f{print}' step45_local_github_runtime_test.go > "$diag/src/main.go"
+          printf 'module diagfixture\n\ngo 1.26.6\n' > "$diag/src/go.mod"
+          python3 - "$diag" <<'PY'
+          import os, statistics, subprocess, sys, time
+          diag = sys.argv[1]
+          env = dict(os.environ, GOWORK="off")
+          first, later = [], []
+          for i in range(10):
+              bindir = os.path.join(diag, f"fx{i}", "bin")
+              os.makedirs(bindir)
+              subprocess.run(["go", "build", "-o", os.path.join(bindir, "vendor-fixture"), "."], cwd=os.path.join(diag, "src"), env=env, check=True)
+              os.symlink(os.path.join(bindir, "vendor-fixture"), os.path.join(bindir, "claude"))
+              for bucket in (first, later, later):
+                  t = time.monotonic()
+                  subprocess.run([os.path.join(bindir, "claude"), "--version"], capture_output=True, check=True)
+                  bucket.append(round((time.monotonic() - t) * 1000))
+          ps = []
+          for _ in range(100):
+              t = time.monotonic()
+              out = subprocess.run(["/bin/ps", "-axo", "pid=,ppid=,pgid=,stat="], capture_output=True, check=True).stdout
+              ps.append(round((time.monotonic() - t) * 1000))
+          print("DIAG first exec ms:", first)
+          print("DIAG later exec ms:", later)
+          print("DIAG ps ms: median", statistics.median(ps), "max", max(ps), "rows", out.count(b"\n"))
+          PY
+
       # GOWORK=off + -race matches the Makefile gate (`make test`). The
       # sibling ../donmai is now present, so the live-daemon steps
       # (step1..step6 in the root package) execute instead of skipping.
@@ -187,7 +224,8 @@ jobs:
         working-directory: donmai-smokes
         run: |
           set -o pipefail
-          GOWORK=off go test -race -v ./... -timeout 18m 2>&1 | tee "${RUNNER_TEMP}/gotest.log"
+          # TEMPORARY (revert): only the wizard smoke, 20 times in a row.
+          GOWORK=off go test -race -v -run '^TestHostSetupWizardGuidance$' -count=20 . -timeout 60m 2>&1 | tee "${RUNNER_TEMP}/gotest.log"
 
       # Skip-count visibility. `go test` exits 0 whether a
       # test PASSED or SKIPPED, so coverage can silently drain away one skip
@@ -238,6 +276,7 @@ jobs:
       # fix removes — or never reported PASS, fail the job even though `go test`
       # exited 0. A deliberately-broken sibling checkout thus reds this repo.
       - name: Guard — daemon-lifecycle smoke must actually execute
+        if: false # TEMPORARY (revert): the repeat run executes one test only
         working-directory: donmai-smokes
         run: |
           LOG="${RUNNER_TEMP}/gotest.log"
@@ -263,6 +302,7 @@ jobs:
       # 2026-08-13, ubuntu+macos both green in ~15-24s each) — this step
       # exists so that changes ever regressing.
       - name: Guard — pi harness real-binary lane must actually execute
+        if: false # TEMPORARY (revert): the repeat run executes one test only
         working-directory: donmai-smokes
         run: |
           LOG="${RUNNER_TEMP}/gotest.log"
