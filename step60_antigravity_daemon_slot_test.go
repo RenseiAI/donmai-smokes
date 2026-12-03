@@ -366,17 +366,25 @@ func TestAntigravityDaemonSlot(t *testing.T) {
 			}
 		}
 		r := l.agy.reports(t)[0]
-		if !waitProcessGone(r.PID, 10*time.Second) {
-			t.Logf("the hung program (pid %d) still runs after the scan returned", r.PID)
+		if len(r.Children) != 1 {
+			t.Errorf("the hung program recorded children %v; want the one it started", r.Children)
+		}
+		// The scan's deadline kills the read's whole process group, and the
+		// read removes its usage directory when it ends: both hold while the
+		// daemon still runs.
+		for _, pid := range append([]int{r.PID}, r.Children...) {
+			if !waitProcessGone(pid, 10*time.Second) {
+				t.Errorf("process %d of the hung read is still running 10s after the scan returned", pid)
+			}
+		}
+		if !waitPathGone(r.Cwd, 10*time.Second) {
+			t.Errorf("the read's usage directory %s outlived the read by 10s", r.Cwd)
 		}
 		l.daemon.Stop()
 		for _, pid := range append([]int{r.PID}, r.Children...) {
 			if !waitProcessGone(pid, 10*time.Second) {
 				t.Errorf("process %d of the hung read is still running after the daemon stopped", pid)
 			}
-		}
-		if len(r.Children) != 1 {
-			t.Errorf("the hung program recorded children %v; want the one it started", r.Children)
 		}
 		if _, err := os.Stat(r.Cwd); !errors.Is(err, os.ErrNotExist) {
 			t.Errorf("the read's usage directory %s outlived the daemon (%v)", r.Cwd, err)
@@ -444,6 +452,20 @@ func observationsHelp(t *testing.T, binary string) string {
 		t.Logf("`donmai host observations --help` exited: %v", err)
 	}
 	return string(out)
+}
+
+// waitPathGone polls until path no longer exists or the wait ends.
+func waitPathGone(path string, within time.Duration) bool {
+	deadline := time.Now().Add(within)
+	for {
+		if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+			return true
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
 }
 
 // copyFakeAgy installs a copy of the built stand-in under the name `agy` in a
