@@ -29,6 +29,7 @@ package smokes
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -273,6 +274,29 @@ func waitProcessGone(pid int, within time.Duration) bool {
 	return processGone(pid)
 }
 
+// assertLaterLaunches checks what must hold if the runner starts the program
+// again after the session's own turn (it may, for instance, try to resume):
+// each later launch has the adapter's launch shape, received no prompt (the
+// program does not advertise session loading, so a refused resume never
+// prompts it), and its process is gone. Whether a later launch exists is
+// runner policy and is not asserted; the count is logged.
+func assertLaterLaunches(t *testing.T, f *antigravityFixture) {
+	t.Helper()
+	all := f.agy.reports(t)
+	t.Logf("launches of the program: %d", len(all))
+	for i, r := range all[1:] {
+		t.Run(fmt.Sprintf("later_launch_%d", i+2), func(t *testing.T) {
+			assertAdapterLaunchShape(t, r)
+			if len(r.Prompts) != 0 {
+				t.Errorf("prompts the later launch received = %q; want none", r.Prompts)
+			}
+			if !waitProcessGone(r.PID, 10*time.Second) {
+				t.Errorf("the later launch (pid %d) is still running", r.PID)
+			}
+		})
+	}
+}
+
 // TestAntigravityHarnessSmoke_StubAgent_CompletedTurn drives one whole turn:
 // spawn the program, prompt it, read its streamed updates through to the one
 // terminal result, with a permission request in the middle that the session
@@ -321,6 +345,7 @@ func TestAntigravityHarnessSmoke_StubAgent_CompletedTurn(t *testing.T) {
 	if !waitProcessGone(r.PID, 10*time.Second) {
 		t.Errorf("the program (pid %d) is still running after the session ended", r.PID)
 	}
+	assertLaterLaunches(t, f)
 	// The program's own working directory was the session worktree, not the
 	// directory holding the program.
 	if r.Cwd == "" || strings.HasPrefix(r.Cwd, f.agy.dir) {
@@ -442,6 +467,7 @@ func TestAntigravityHarnessSmoke_StubAgent_DeniedToolCall(t *testing.T) {
 		t.Errorf("permission answers the program saw = %v; want [deny] (the reject option)", r.Permission)
 	}
 	assertAdapterLaunchShape(t, r)
+	assertLaterLaunches(t, f)
 }
 
 // TestAntigravityHarnessSmoke_StubAgent_MissingCapability: every session the

@@ -16,6 +16,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -45,6 +46,28 @@ func (d fakeAgyDir) report(t *testing.T) fakeAgyReport {
 		t.Fatalf("decode the fake program's report: %v\n%s", err, b)
 	}
 	return r
+}
+
+// reports returns the report of every launch of the program, in launch
+// order: fake-agy.report, then fake-agy.report.2, .3 and so on.
+func (d fakeAgyDir) reports(t *testing.T) []fakeAgyReport {
+	t.Helper()
+	var out []fakeAgyReport
+	for n := 1; ; n++ {
+		name := "fake-agy.report"
+		if n > 1 {
+			name = fmt.Sprintf("%s.%d", name, n)
+		}
+		b, err := os.ReadFile(filepath.Join(d.dir, name)) //nolint:gosec // G304: the test's own directory.
+		if err != nil {
+			return out
+		}
+		var r fakeAgyReport
+		if err := json.Unmarshal(b, &r); err != nil {
+			t.Fatalf("decode %s: %v\n%s", name, err, b)
+		}
+		out = append(out, r)
+	}
 }
 
 // fakeAgyReport mirrors the report the fake program writes.
@@ -533,5 +556,43 @@ func TestFakeAgy_SystemPromptCapability(t *testing.T) {
 				t.Fatalf("advertises the system prompt append = %v, want %v", got, want)
 			}
 		})
+	}
+}
+
+func TestFakeAgy_LaterLaunchesKeepEarlierReports(t *testing.T) {
+	d := installFakeAgy(t, "turn")
+	first := startACP(t, d, rejectingClient)
+	first.handshake()
+	path := filepath.Join(d.dir, "fake-agy.report")
+	before, err := os.ReadFile(path) //nolint:gosec // G304: the test's own directory.
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	second := startACP(t, d, rejectingClient)
+	second.handshake()
+	if err := exec.Command(d.program(), "-p", "/usage", "--output-format", "json").Run(); err == nil { //nolint:gosec // the test built it.
+		t.Fatal("the usage form with the turn script exited zero")
+	}
+
+	after, err := os.ReadFile(path) //nolint:gosec // G304: the test's own directory.
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(before) != string(after) {
+		t.Fatalf("a later launch changed the first report:\nbefore %s\nafter  %s", before, after)
+	}
+	all := d.reports(t)
+	if len(all) != 3 {
+		t.Fatalf("reports = %d, want one per launch (3: two sessions and the usage form)", len(all))
+	}
+	if got := strings.Join(all[1].Methods, ","); got != "initialize" {
+		t.Fatalf("second launch methods = %s, want initialize", got)
+	}
+	if len(all[2].Argv) == 0 || all[2].Argv[0] != "-p" {
+		t.Fatalf("third launch argv = %v, want the usage form", all[2].Argv)
+	}
+	if all[0].PID == all[1].PID {
+		t.Fatalf("two launches report the same process id %d", all[0].PID)
 	}
 }

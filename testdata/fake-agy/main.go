@@ -10,7 +10,10 @@
 // runner hands the child:
 //
 //	fake-agy.script   one line, the scripted case (see below)
-//	fake-agy.report   written after every message: what the program saw
+//	fake-agy.report   written after every message: what the first launch saw.
+//	                  A later launch (a second session start, or the usage
+//	                  form) never overwrites it: it claims fake-agy.report.2,
+//	                  then .3, and so on, in launch order.
 //
 // Scripted cases:
 //
@@ -84,6 +87,7 @@ type message struct {
 type agent struct {
 	script string
 	dir    string
+	report string
 	out    io.Writer
 	wmu    sync.Mutex
 
@@ -108,10 +112,12 @@ func run() int {
 		exe = resolved
 	}
 	dir := filepath.Dir(exe)
+	reportPath := claimReport(dir)
 	raw, _ := os.ReadFile(filepath.Join(dir, "fake-agy.script")) //nolint:gosec // beside the program, written by the test.
 	a := &agent{
 		script:  strings.TrimSpace(string(raw)),
 		dir:     dir,
+		report:  reportPath,
 		out:     os.Stdout,
 		waiting: map[string]chan json.RawMessage{},
 		cancel:  make(chan struct{}),
@@ -170,11 +176,32 @@ func (a *agent) usage() int {
 	}
 }
 
+// claimReport reserves this launch's report file: fake-agy.report for the
+// first launch, then fake-agy.report.2, .3 and so on. The reservation is an
+// exclusive create, so launches that overlap never share a file.
+func claimReport(dir string) string {
+	for n := 1; ; n++ {
+		path := filepath.Join(dir, "fake-agy.report")
+		if n > 1 {
+			path = fmt.Sprintf("%s.%d", path, n)
+		}
+		f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600) //nolint:gosec // beside the program.
+		if err == nil {
+			_, _ = f.WriteString("{}")
+			_ = f.Close()
+			return path
+		}
+		if !os.IsExist(err) || n > 1000 {
+			return path
+		}
+	}
+}
+
 func (a *agent) save() {
 	a.mu.Lock()
 	b, _ := json.Marshal(a.rep)
 	a.mu.Unlock()
-	path := filepath.Join(a.dir, "fake-agy.report")
+	path := a.report
 	tmp := path + ".tmp"
 	if os.WriteFile(tmp, b, 0o600) == nil { //nolint:gosec // beside the program.
 		_ = os.Rename(tmp, path) //nolint:gosec // as above.
