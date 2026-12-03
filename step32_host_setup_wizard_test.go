@@ -49,6 +49,12 @@ var hostSetupPrompts = []wizardPrompt{
 	{"Count this installation? [y/N]", "n"},
 }
 
+// wizardPromptWait bounds how long the smoke waits for the next wizard
+// prompt. It is a liveness bound, not a speed assertion: between prompts
+// setup runs external programs (native CLI checks, git), and the first run
+// of a system tool on a fresh macOS runner can take several seconds.
+const wizardPromptWait = 30 * time.Second
+
 // wizardUnfinishedCheck is the text setup prints when a native CLI version or
 // login check reached no verdict within its time limit, even after its one
 // retry, and no profile passed.
@@ -233,7 +239,7 @@ func TestHostSetupWizardGuidance(t *testing.T) {
 
 	cursor := 0
 	for i, prompt := range hostSetupPrompts {
-		next, ok := waitWizardMarker(output, prompt.marker, cursor, 5*time.Second)
+		next, ok := waitWizardMarker(output, prompt.marker, cursor, wizardPromptWait)
 		if !ok {
 			transcript := output.snapshot()
 			// Setup reports a native check that ran out of time apart from

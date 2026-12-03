@@ -483,7 +483,7 @@ func wizardExpectTLSRefusal(t *testing.T, binary, fixtureHome, proxy, ca string,
 	})
 	cursor := 0
 	for _, prompt := range hostSetupPrompts[:11] {
-		next, ok := waitWizardMarker(output, prompt.marker, cursor, 5*time.Second)
+		next, ok := waitWizardMarker(output, prompt.marker, cursor, wizardPromptWait)
 		if !ok {
 			t.Fatal("owned TLS refusal wizard stopped before GitHub repository prompt")
 		}
