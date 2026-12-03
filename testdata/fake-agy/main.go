@@ -21,6 +21,10 @@
 //	cancel         answers "working", then waits for session/cancel
 //	resume         advertises session loading; session/load replays one message
 //	               and the following prompt answers naming the loaded session
+//	denied-tool    a tool call named AskUserQuestion with a permission request, then
+//	               a final message saying how the request was answered
+//	no-system-prompt  like turn, but the program leaves out the system prompt
+//	               append capability at initialize
 //	auth           advertises sign-in methods; session/new fails -32000
 //	quota          a quota notice as message text, then end_turn
 //	quota-error    an error answer carrying a quota code
@@ -155,7 +159,7 @@ func (a *agent) headlessUsage() bool {
 func (a *agent) usage() int {
 	switch a.script {
 	case "usage-valid":
-		fmt.Println(`{"groups":[{"name":"default","windows":[{"kind":"five_hour","used_percent":12,"resets_in_seconds":9000},{"kind":"weekly","used_percent":3,"resets_in_seconds":400000}]}]}`)
+		fmt.Println(`{"quota":{"default-five-hour":{"remaining_fraction":0.88,"reset_in_seconds":9000},"default-weekly":{"remaining_fraction":0.97,"reset_in_seconds":400000}}}`)
 		return 0
 	case "usage-garbage":
 		fmt.Println("usage: <<not a report>> ]]{")
@@ -284,8 +288,9 @@ func (a *agent) request(m message) {
 		a.result(m.ID, map[string]any{
 			"protocolVersion": 1,
 			"agentCapabilities": map[string]any{
-				"loadSession":        a.script == "resume",
-				"promptCapabilities": map[string]any{},
+				"loadSession":         a.script == "resume",
+				"promptCapabilities":  map[string]any{},
+				"sessionCapabilities": a.sessionCapabilities(),
 			},
 			"authMethods": methods,
 			"agentInfo":   map[string]any{"name": "fake-agy", "version": "0.0.1"},
@@ -320,6 +325,15 @@ func (a *agent) request(m message) {
 	}
 }
 
+// sessionCapabilities advertises the system prompt append every
+// runner-composed session needs, except in the case that leaves it out.
+func (a *agent) sessionCapabilities() map[string]any {
+	if a.script == "no-system-prompt" {
+		return map[string]any{}
+	}
+	return map[string]any{"systemPrompt": map[string]any{}}
+}
+
 func (a *agent) prompt(m message) {
 	var p struct {
 		SessionID string `json:"sessionId"`
@@ -337,7 +351,7 @@ func (a *agent) prompt(m message) {
 	end := func(reason string) { a.result(m.ID, map[string]any{"stopReason": reason}) }
 
 	switch a.script {
-	case "turn":
+	case "turn", "no-system-prompt":
 		a.update(sid, map[string]any{"sessionUpdate": "agent_thought_chunk", "content": map[string]any{"type": "text", "text": "thinking"}})
 		a.chunk(sid, "m1", "Looking at the file.")
 		a.update(sid, map[string]any{"sessionUpdate": "tool_call", "toolCallId": "t1", "title": "Run tests", "kind": "execute", "status": "pending", "rawInput": map[string]any{"command": "go test ./..."}})
@@ -363,6 +377,32 @@ func (a *agent) prompt(m message) {
 		a.record(func(r *report) { r.Permission = append(r.Permission, chosen) })
 		a.update(sid, map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": "t1", "status": "failed"})
 		a.chunk(sid, "m2", "permission outcome: "+chosen+"\n\n"+workVerdictMarker+"\n")
+		end("end_turn")
+	case "denied-tool":
+		a.chunk(sid, "m1", "Asking the person a question.")
+		a.update(sid, map[string]any{"sessionUpdate": "tool_call", "toolCallId": "t1", "title": "Ask a question", "kind": "other", "status": "pending", "name": "AskUserQuestion", "rawInput": map[string]any{"question": "which file?"}})
+		body := a.ask("session/request_permission", map[string]any{
+			"sessionId": sid,
+			"toolCall":  map[string]any{"toolCallId": "t1", "title": "Ask a question", "kind": "other", "name": "AskUserQuestion", "rawInput": map[string]any{"question": "which file?"}},
+			"options": []any{
+				map[string]any{"optionId": "allow", "name": "Allow", "kind": "allow_once"},
+				map[string]any{"optionId": "deny", "name": "Deny", "kind": "reject_once"},
+			},
+		})
+		var ans struct {
+			Outcome struct {
+				Outcome  string `json:"outcome"`
+				OptionID string `json:"optionId"`
+			} `json:"outcome"`
+		}
+		_ = json.Unmarshal(body, &ans)
+		chosen := ans.Outcome.OptionID
+		if chosen == "" {
+			chosen = ans.Outcome.Outcome
+		}
+		a.record(func(r *report) { r.Permission = append(r.Permission, chosen) })
+		a.update(sid, map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": "t1", "status": "failed"})
+		a.chunk(sid, "m2", "carrying on without asking; outcome: "+chosen+"\n\n"+workVerdictMarker+"\n")
 		end("end_turn")
 	case "steer":
 		a.mu.Lock()

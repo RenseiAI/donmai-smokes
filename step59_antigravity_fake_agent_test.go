@@ -456,15 +456,13 @@ func TestFakeAgy_UsageOutput(t *testing.T) {
 				t.Fatalf("run the usage form: %v", err)
 			}
 			var parsed struct {
-				Groups []struct {
-					Windows []struct {
-						Kind string `json:"kind"`
-					} `json:"windows"`
-				} `json:"groups"`
+				Quota map[string]struct {
+					Remaining float64 `json:"remaining_fraction"`
+				} `json:"quota"`
 			}
 			err = json.Unmarshal(out, &parsed)
 			if tc.wantValid {
-				if err != nil || len(parsed.Groups) != 1 || len(parsed.Groups[0].Windows) != 2 {
+				if err != nil || len(parsed.Quota) != 2 || parsed.Quota["default-weekly"].Remaining == 0 {
 					t.Fatalf("valid usage output did not parse as a report: err=%v out=%s", err, out)
 				}
 				return
@@ -487,5 +485,53 @@ func TestFakeAgy_UnscriptedCaseFailsLoudly(t *testing.T) {
 	}
 	if err := exec.Command(d.program(), "-p", "/usage", "--output-format", "json").Run(); err == nil { //nolint:gosec // the test built it.
 		t.Fatal("an unscripted usage case exited zero")
+	}
+}
+
+func TestFakeAgy_DeniedToolCallCarriesOnAfterTheAnswer(t *testing.T) {
+	d := installFakeAgy(t, "denied-tool")
+	var named string
+	w := startACP(t, d, func(method string, params json.RawMessage) any {
+		var p struct {
+			ToolCall struct {
+				Name string `json:"name"`
+			} `json:"toolCall"`
+		}
+		_ = json.Unmarshal(params, &p)
+		named = p.ToolCall.Name
+		return rejectingClient(method, params)
+	})
+	w.handshake()
+	w.call("session/new", map[string]any{"cwd": d.dir, "mcpServers": []any{}})
+	answer := w.start("session/prompt", promptParams("fake-session-1", "go"))
+	w.untilText("carrying on without asking; outcome: deny")
+	if got := stopReason(t, w.wait(answer, "the prompt")); got != "end_turn" {
+		t.Fatalf("stop reason = %q", got)
+	}
+	if named != "AskUserQuestion" {
+		t.Fatalf("the permission request named tool %q, want AskUserQuestion", named)
+	}
+}
+
+func TestFakeAgy_SystemPromptCapability(t *testing.T) {
+	for script, want := range map[string]bool{"turn": true, "no-system-prompt": false} {
+		t.Run(script, func(t *testing.T) {
+			d := installFakeAgy(t, script)
+			w := startACP(t, d, rejectingClient)
+			var init struct {
+				AgentCapabilities struct {
+					SessionCapabilities struct {
+						SystemPrompt *json.RawMessage `json:"systemPrompt"`
+					} `json:"sessionCapabilities"`
+				} `json:"agentCapabilities"`
+			}
+			body := w.call("initialize", map[string]any{"protocolVersion": 1, "clientInfo": map[string]any{"name": "smoke-client", "version": "0.0.1"}})
+			if err := json.Unmarshal(body, &init); err != nil {
+				t.Fatal(err)
+			}
+			if got := init.AgentCapabilities.SessionCapabilities.SystemPrompt != nil; got != want {
+				t.Fatalf("advertises the system prompt append = %v, want %v", got, want)
+			}
+		})
 	}
 }

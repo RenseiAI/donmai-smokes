@@ -59,6 +59,12 @@ type antigravityRunResult struct {
 	Error       string `json:"error"`
 	FailureMode string `json:"failureMode"`
 	WorkResult  string `json:"workResult"`
+
+	ResolverDecisions []struct {
+		Kind        string `json:"kind"`
+		Field       string `json:"field"`
+		SelectedRef string `json:"selectedRef"`
+	} `json:"resolverDecisions"`
 }
 
 type antigravityFixture struct {
@@ -125,7 +131,7 @@ func setupAntigravityFixture(t *testing.T, name, script string) *antigravityFixt
 				"workerId":        "smoke-worker",
 				"authToken":       "smoke-token",
 				"platformUrl":     srv.URL,
-				"resolvedProfile": map[string]any{"provider": "antigravity", "model": "fake-model"},
+				"resolvedProfile": map[string]any{"harness": "antigravity", "model": "fake-model"},
 				"stageBudget":     map[string]any{"maxDurationSeconds": antigravityStageBudgetSeconds},
 			})
 			return
@@ -162,12 +168,16 @@ func (f *antigravityFixture) recordStatus(r *http.Request) {
 	f.statusMu.Unlock()
 }
 
+// ambientKeyPlaceholder is the value of the key variables the lane puts in
+// the runner's own environment. They are not keys; the lane asserts the
+// program never sees them on host sign-in.
+const ambientKeyPlaceholder = "ambient-placeholder-not-a-key"
+
 // command builds the runner invocation. The program is found the way a
-// person's install is: `agy` on an absolute PATH directory. No variable that
-// the adapter refuses (home, configuration location, injection, remote-shell
-// markers, program-prefixed names) is set for the session; HOME and the
-// configuration location here belong to the runner's own process, which is
-// where the adapter reads them from.
+// person's install is: `agy` on an absolute PATH directory. The runner's own
+// environment carries a home and configuration location, which the program
+// inherits; the lane sets no variable for the session itself, and puts two
+// key variables in the runner's environment to prove they stop there.
 func (f *antigravityFixture) command(ctx context.Context) *exec.Cmd {
 	cmd := exec.CommandContext(
 		ctx, f.donmaiBinary, //nolint:gosec // binary + flags are test-controlled.
@@ -179,7 +189,11 @@ func (f *antigravityFixture) command(ctx context.Context) *exec.Cmd {
 	path := []string{f.fakeBinDir, f.agy.dir, "/usr/bin", "/bin", "/usr/sbin", "/sbin"}
 	cmd.Env = []string{
 		"PATH=" + strings.Join(path, string(os.PathListSeparator)),
+		"HOME=" + f.home,
+		"XDG_CONFIG_HOME=" + filepath.Join(f.home, ".config"),
 		"DONMAI_STATE_HOME=" + f.home,
+		"GEMINI_API_KEY=" + ambientKeyPlaceholder,
+		"GOOGLE_API_KEY=" + ambientKeyPlaceholder,
 		"NO_COLOR=1",
 	}
 	return cmd
@@ -273,6 +287,17 @@ func TestAntigravityHarnessSmoke_StubAgent_CompletedTurn(t *testing.T) {
 	if res.Status != "completed" {
 		t.Fatalf("status = %q (failureMode=%q error=%q); want completed\n--- stdout ---\n%s\n--- stderr ---\n%s",
 			res.Status, res.FailureMode, res.Error, stdout, stderr)
+	}
+
+	// Launch by name: the session named the harness and nothing inferred it.
+	var explicit bool
+	for _, d := range res.ResolverDecisions {
+		if d.Field == "harness" && d.Kind == "explicit" && d.SelectedRef == "harness:antigravity@harness/v2" {
+			explicit = true
+		}
+	}
+	if !explicit {
+		t.Errorf("resolver decisions = %+v; want an explicit harness decision for antigravity", res.ResolverDecisions)
 	}
 
 	r := f.agy.report(t)
@@ -397,14 +422,92 @@ func TestAntigravityHarnessSmoke_StubAgent_Refusals(t *testing.T) {
 	}
 }
 
-// The cases below need runner capabilities that are not built yet. Each
-// declines (recorded in the liveness ledger) naming the one capability it
-// waits for; removing the decline turns the case on.
+// TestAntigravityHarnessSmoke_StubAgent_DeniedToolCall: the program asks
+// permission for a tool the session's default deny list names. The request is
+// answered with a reject option, never allow, and the turn goes on to its
+// end.
+func TestAntigravityHarnessSmoke_StubAgent_DeniedToolCall(t *testing.T) {
+	f := setupAntigravityFixture(t, "deniedtool", "denied-tool")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
+	defer cancel()
+	res, stdout, stderr := f.run(t, ctx)
+
+	if res.Status != "completed" {
+		t.Fatalf("status = %q (failureMode=%q error=%q); the turn must go on after a denied call\n--- stdout ---\n%s\n--- stderr ---\n%s",
+			res.Status, res.FailureMode, res.Error, stdout, stderr)
+	}
+	r := f.agy.report(t)
+	if len(r.Permission) != 1 || r.Permission[0] != "deny" {
+		t.Errorf("permission answers the program saw = %v; want [deny] (the reject option)", r.Permission)
+	}
+	assertAdapterLaunchShape(t, r)
+}
+
+// TestAntigravityHarnessSmoke_StubAgent_MissingCapability: every session the
+// runner composes appends instructions, which reach the program only when it
+// advertises the system prompt append. A program that leaves it out must be
+// refused before it is ever prompted, and stopped.
+func TestAntigravityHarnessSmoke_StubAgent_MissingCapability(t *testing.T) {
+	f := setupAntigravityFixture(t, "nocapability", "no-system-prompt")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
+	defer cancel()
+	res, stdout, stderr := f.run(t, ctx)
+
+	if res.Status == "completed" {
+		t.Fatalf("a program without the system prompt append capability completed a session\n--- stdout ---\n%s", stdout)
+	}
+	if res.FailureMode != "spawn-failed" {
+		t.Errorf("failureMode = %q; want spawn-failed (the refusal comes before any turn)\nerror=%q\n--- stderr ---\n%s", res.FailureMode, res.Error, stderr)
+	}
+	r := f.agy.report(t)
+	if len(r.Prompts) != 0 {
+		t.Errorf("the program received %d prompts; a refused session is never prompted", len(r.Prompts))
+	}
+	if !waitProcessGone(r.PID, 10*time.Second) {
+		t.Errorf("the program (pid %d) is still running after the refusal", r.PID)
+	}
+}
+
+// The cases below need runner behaviour that the binary under test does not
+// have yet. Each declines (recorded in the liveness ledger) naming the one
+// capability it waits for; removing the decline turns the case on. An opt-out
+// (-short, the live-process knob) is recorded as an opt-out first, so a
+// short run is never reported as a decline.
+
+func declineUntil(t *testing.T, waitsFor string) {
+	t.Helper()
+	afh.SkipIfShort(t, "end-to-end agent-run smoke")
+	afh.SkipIfKnob(t, afh.SkipLiveDaemonEnv, "operator opted out of live-process smokes")
+	afh.DeclineLive(t, "%s", waitsFor)
+}
+
+// TestAntigravityHarnessSmoke_StubAgent_MissingCapabilityTypedRefusal: the
+// refusal above, read as a typed one: a delivery-unsupported denial naming
+// the channel, reported as spawn-failed, with no retry.
+func TestAntigravityHarnessSmoke_StubAgent_MissingCapabilityTypedRefusal(t *testing.T) {
+	declineUntil(t, "waits for the typed refusal of a missing program capability (delivery_unsupported with its channel)")
+	f := setupAntigravityFixture(t, "nocapabilitytyped", "no-system-prompt")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
+	defer cancel()
+	res, stdout, stderr := f.run(t, ctx)
+	if res.FailureMode != "spawn-failed" || !strings.Contains(res.Error, "delivery_unsupported") {
+		t.Fatalf("failureMode=%q error=%q; want spawn-failed carrying delivery_unsupported and its channel\n--- stdout ---\n%s\n--- stderr ---\n%s",
+			res.FailureMode, res.Error, stdout, stderr)
+	}
+	if r := f.agy.report(t); len(r.Prompts) != 0 {
+		t.Errorf("the program received %d prompts; want none", len(r.Prompts))
+	}
+}
 
 // TestAntigravityHarnessSmoke_StubAgent_Steer sends a second prompt during a
-// turn and expects the program to answer it within the same turn.
+// turn. Steering has three outcomes with fixed notice phrases: delivered,
+// "message not delivered" and "message delivery unknown"; this case drives the
+// delivered one.
 func TestAntigravityHarnessSmoke_StubAgent_Steer(t *testing.T) {
-	afh.DeclineLive(t, "waits for message injection (steering) in the Antigravity adapter and a way to deliver it during an `agent run` turn")
+	declineUntil(t, "waits for steering the running turn in the Antigravity adapter and a way to deliver it during an `agent run` turn")
 	f := setupAntigravityFixture(t, "steer", "steer")
 
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
@@ -417,13 +520,18 @@ func TestAntigravityHarnessSmoke_StubAgent_Steer(t *testing.T) {
 	if len(r.Prompts) != 2 {
 		t.Fatalf("prompts the program received = %q; want the session prompt and one steering prompt", r.Prompts)
 	}
+	for _, phrase := range []string{"message not delivered", "message delivery unknown"} {
+		if strings.Contains(stdout+stderr, phrase) {
+			t.Errorf("a delivered steering message reported %q", phrase)
+		}
+	}
 }
 
 // TestAntigravityHarnessSmoke_StubAgent_Resume starts a second session from
 // the first one's stored program session id and expects a load, not a new
 // session.
 func TestAntigravityHarnessSmoke_StubAgent_Resume(t *testing.T) {
-	afh.DeclineLive(t, "waits for session resume in the Antigravity adapter (it declares no resume yet)")
+	declineUntil(t, "waits for session resume in the Antigravity adapter (it declares no resume yet)")
 	f := setupAntigravityFixture(t, "resume", "resume")
 
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
@@ -438,13 +546,13 @@ func TestAntigravityHarnessSmoke_StubAgent_Resume(t *testing.T) {
 	}
 }
 
-// TestAntigravityHarnessSmoke_StubAgent_UsageReading expects the runner to
-// read usage with exactly the documented command form, and to treat output it
-// does not recognize as unknown rather than zero.
+// TestAntigravityHarnessSmoke_StubAgent_UsageReading expects the usage read
+// to run exactly the documented command form. The adapter reads usage today
+// only through its Go interface; no `agent run` surface reaches it.
 func TestAntigravityHarnessSmoke_StubAgent_UsageReading(t *testing.T) {
 	for _, script := range []string{"usage-valid", "usage-garbage"} {
 		t.Run(script, func(t *testing.T) {
-			afh.DeclineLive(t, "waits for usage reading in the Antigravity adapter (the documented usage command form)")
+			declineUntil(t, "waits for a runner surface that reads usage (the adapter offers it only as a Go interface)")
 			f := setupAntigravityFixture(t, script, script)
 
 			ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
