@@ -243,12 +243,7 @@ func TestHostSetupWizardGuidance(t *testing.T) {
 
 	cursor := 0
 	for i, prompt := range hostSetupPrompts {
-		waitStart := time.Now()
 		next, ok := waitWizardMarker(output, prompt.marker, cursor, wizardPromptWait)
-		// TEMPORARY (revert): record slow prompts for the repeat run.
-		if waited := time.Since(waitStart); waited > time.Second {
-			t.Logf("TEMPORARY slow prompt %d/%d %q: %s", i+1, len(hostSetupPrompts), prompt.marker, waited.Round(time.Millisecond))
-		}
 		if !ok {
 			transcript := output.snapshot()
 			// Setup reports a native check that ran out of time apart from
@@ -370,8 +365,6 @@ func TestHostSetupWizardGuidance(t *testing.T) {
 		t.Errorf("real setup omitted native version/login probes: version=%d login=%d", versionProbes, loginProbes)
 	}
 	transcript := strings.ReplaceAll(output.snapshot(), "\r", "")
-	// TEMPORARY (revert): count setup's retry warnings for the repeat run.
-	t.Logf("TEMPORARY native check retries: %d", strings.Count(transcript, "retrying once"))
 	if strings.Contains(string(data), profileFixtureToken) || strings.Contains(transcript, profileFixtureToken) {
 		t.Error("synthetic GitHub source credential leaked to config or setup output")
 	}
