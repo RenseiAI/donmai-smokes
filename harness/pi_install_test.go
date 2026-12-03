@@ -1,11 +1,24 @@
 package harness
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 )
+
+// TestMain removes the shared pi installs the resolver tests leave behind.
+func TestMain(m *testing.M) {
+	code := m.Run()
+	if err := RemoveSharedInstalls(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		if code == 0 {
+			code = 1
+		}
+	}
+	os.Exit(code)
+}
 
 func TestEnsurePiBinary_NewerPATHDoesNotBypassExactPin(t *testing.T) {
 	tests := []struct {
@@ -30,13 +43,19 @@ func TestEnsurePiBinary_NewerPATHDoesNotBypassExactPin(t *testing.T) {
 			if version, ok := probePiVersion(got); !ok || version != tt.wantPin {
 				t.Fatalf("resolved pi version = %q (ok=%t), want exact pin %q", version, ok, tt.wantPin)
 			}
+			if again := EnsurePiBinary(t); again != got {
+				t.Fatalf("second EnsurePiBinary = %q, want the shared install %q", again, got)
+			}
 			installLog, err := os.ReadFile(npmPath + ".log")
 			if err != nil {
 				t.Fatalf("read fake npm install log: %v", err)
 			}
 			wantPackage := piNpmPackage + "@" + tt.wantPin
 			if strings.TrimSpace(string(installLog)) != wantPackage {
-				t.Fatalf("npm installed %q, want %q", strings.TrimSpace(string(installLog)), wantPackage)
+				t.Fatalf("npm install log = %q, want exactly one install of %q", strings.TrimSpace(string(installLog)), wantPackage)
+			}
+			if err := os.WriteFile(filepath.Join(filepath.Dir(got), "pi-wrapper"), nil, 0o600); err == nil && os.Geteuid() != 0 {
+				t.Fatalf("wrote into the shared install's bin directory %s; want it read-only", filepath.Dir(got))
 			}
 		})
 	}
@@ -135,7 +154,7 @@ printf '%s\n' \
   'fi' \
   'exit 1' > "$prefix/bin/pi"
 chmod 700 "$prefix/bin/pi"
-printf '%s\n' "$package" > "$0.log"
+printf '%s\n' "$package" >> "$0.log"
 `
 	if err := os.WriteFile(path, []byte(script), 0o700); err != nil {
 		t.Fatalf("write fake npm: %v", err)

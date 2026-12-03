@@ -38,6 +38,15 @@ import (
 func TestMain(m *testing.M) {
 	code := m.Run()
 
+	// The pinned pi is installed once per process and shared read-only by
+	// every pi lane; it outlives each test's TempDir, so remove it here.
+	if err := afh.RemoveSharedInstalls(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		if code == 0 {
+			code = 1
+		}
+	}
+
 	verdict := afh.CheckLiveness()
 	// Print the tally unconditionally. `go test` surfaces it under -v or on
 	// failure, which is exactly when someone is asking what actually ran —
