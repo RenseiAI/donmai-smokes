@@ -49,6 +49,10 @@ var hostSetupPrompts = []wizardPrompt{
 	{"Count this installation? [y/N]", "n"},
 }
 
+// wizardUnfinishedCheck is the text setup prints when a native CLI version or
+// login check reached no verdict within its time limit.
+const wizardUnfinishedCheck = "native check did not finish"
+
 type wizardPTYOutput struct {
 	mu     sync.Mutex
 	text   strings.Builder
@@ -230,7 +234,13 @@ func TestHostSetupWizardGuidance(t *testing.T) {
 	for i, prompt := range hostSetupPrompts {
 		next, ok := waitWizardMarker(output, prompt.marker, cursor, 5*time.Second)
 		if !ok {
-			t.Fatalf("wizard prompt %d/%d %q missing\ntranscript:\n%s", i+1, len(hostSetupPrompts), prompt.marker, output.snapshot())
+			transcript := output.snapshot()
+			// Setup reports a native check that ran out of time apart from
+			// "nothing installed and signed in"; name which one this was.
+			if strings.Contains(transcript, wizardUnfinishedCheck) {
+				t.Fatalf("wizard prompt %d/%d %q missing: a native CLI check did not finish within its time limit (the fixture is installed and signed in)\ntranscript:\n%s", i+1, len(hostSetupPrompts), prompt.marker, transcript)
+			}
+			t.Fatalf("wizard prompt %d/%d %q missing\ntranscript:\n%s", i+1, len(hostSetupPrompts), prompt.marker, transcript)
 		}
 		cursor = next
 		if _, err := fmt.Fprintln(terminal, prompt.answer); err != nil {
