@@ -596,3 +596,27 @@ func TestFakeAgy_LaterLaunchesKeepEarlierReports(t *testing.T) {
 		t.Fatalf("two launches report the same process id %d", all[0].PID)
 	}
 }
+
+func TestLaunchFormAcceptsExactlyTwoForms(t *testing.T) {
+	cases := []struct {
+		name string
+		argv []string
+		ok   bool
+	}{
+		{"session form", []string{"acp", "--log-file", "x", "--sandbox"}, true},
+		{"usage form", []string{"-p", "/usage", "--output-format", "json"}, true},
+		{"usage form with a sign-in flag", []string{"-p", "/usage", "--output-format", "json", "--login"}, false},
+		{"session form with a sign-in flag", []string{"acp", "--login"}, false},
+		{"session form with a storage flag", []string{"acp", "--gemini-dir", "x"}, false},
+		{"another prompt", []string{"-p", "hello"}, false},
+		{"usage form with an extra flag", []string{"-p", "/usage", "--output-format", "json", "--verbose"}, false},
+		{"no arguments", nil, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := launchFormProblem(tc.argv) == ""; got != tc.ok {
+				t.Fatalf("launchFormProblem(%v) accepted = %v, want %v", tc.argv, got, tc.ok)
+			}
+		})
+	}
+}

@@ -60,6 +60,11 @@ type antigravityRunResult struct {
 	Error       string `json:"error"`
 	FailureMode string `json:"failureMode"`
 	WorkResult  string `json:"workResult"`
+	Summary     string `json:"summary"`
+
+	// SteeringTriggered is set when the runner steered the session after
+	// its turn ended without the work it owes (it woke the session).
+	SteeringTriggered bool `json:"steeringTriggered"`
 
 	ResolverDecisions []struct {
 		Kind        string `json:"kind"`
@@ -274,19 +279,58 @@ func waitProcessGone(pid int, within time.Duration) bool {
 	return processGone(pid)
 }
 
+// usageForm is the one other way the program is ever launched: the documented
+// usage command, with no other flag.
+var usageForm = []string{"-p", "/usage", "--output-format", "json"}
+
+// assertLaunchForm accepts exactly two launch forms, the session form (the acp
+// subcommand, checked in full by assertAdapterLaunchShape) and the usage form,
+// and fails on anything else. A sign-in or storage flag fails either way.
+func assertLaunchForm(t *testing.T, r fakeAgyReport) {
+	t.Helper()
+	if problem := launchFormProblem(r.Argv); problem != "" {
+		t.Errorf("program argv %v: %s", r.Argv, problem)
+		return
+	}
+	if r.Argv[0] == "acp" {
+		assertAdapterLaunchShape(t, r)
+	}
+}
+
+// launchFormProblem names what is wrong with a program's argv, or returns "".
+func launchFormProblem(argv []string) string {
+	for _, arg := range argv {
+		switch arg {
+		case "--login", "--logout", "--gemini-dir", "--app-data-dir", "--dangerously-skip-permissions":
+			return "carries the forbidden flag " + arg
+		}
+	}
+	switch {
+	case strings.Join(argv, "\x00") == strings.Join(usageForm, "\x00"):
+		return ""
+	case len(argv) > 0 && argv[0] == "acp":
+		return ""
+	default:
+		return fmt.Sprintf("is neither the session form (acp first) nor exactly the usage form %v", usageForm)
+	}
+}
+
 // assertLaterLaunches checks what must hold if the runner starts the program
 // again after the session's own turn (it may, for instance, try to resume):
-// each later launch has the adapter's launch shape, received no prompt (the
-// program does not advertise session loading, so a refused resume never
+// each later launch is in one of the two permitted forms, received no prompt
+// (the program does not advertise session loading, so a refused resume never
 // prompts it), and its process is gone. Whether a later launch exists is
 // runner policy and is not asserted; the count is logged.
 func assertLaterLaunches(t *testing.T, f *antigravityFixture) {
 	t.Helper()
 	all := f.agy.reports(t)
 	t.Logf("launches of the program: %d", len(all))
+	if len(all) < 2 {
+		return
+	}
 	for i, r := range all[1:] {
 		t.Run(fmt.Sprintf("later_launch_%d", i+2), func(t *testing.T) {
-			assertAdapterLaunchShape(t, r)
+			assertLaunchForm(t, r)
 			if len(r.Prompts) != 0 {
 				t.Errorf("prompts the later launch received = %q; want none", r.Prompts)
 			}
@@ -496,11 +540,11 @@ func TestAntigravityHarnessSmoke_StubAgent_MissingCapability(t *testing.T) {
 	}
 }
 
-// The cases below need runner behaviour that the binary under test does not
-// have yet. Each declines (recorded in the liveness ledger) naming the one
-// capability it waits for; removing the decline turns the case on. An opt-out
-// (-short, the live-process knob) is recorded as an opt-out first, so a
-// short run is never reported as a decline.
+// A case that waits for runner behaviour the binary under test does not have
+// declines (recorded in the liveness ledger) naming what it waits for;
+// removing the decline turns it on. An opt-out (-short, the live-process
+// knob) is recorded as an opt-out first, so a short run is never reported as
+// a decline.
 
 func declineUntil(t *testing.T, waitsFor string) {
 	t.Helper()
@@ -511,29 +555,41 @@ func declineUntil(t *testing.T, waitsFor string) {
 
 // TestAntigravityHarnessSmoke_StubAgent_MissingCapabilityTypedRefusal: the
 // refusal above, read as a typed one: a delivery-unsupported denial naming
-// the channel, reported as spawn-failed, with no retry.
+// the channel, reported as spawn-failed, the program stopped, no retry.
 func TestAntigravityHarnessSmoke_StubAgent_MissingCapabilityTypedRefusal(t *testing.T) {
-	declineUntil(t, "waits for the typed refusal of a missing program capability (delivery_unsupported with its channel)")
 	f := setupAntigravityFixture(t, "nocapabilitytyped", "no-system-prompt")
 
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
 	defer cancel()
 	res, stdout, stderr := f.run(t, ctx)
-	if res.FailureMode != "spawn-failed" || !strings.Contains(res.Error, "delivery_unsupported") {
-		t.Fatalf("failureMode=%q error=%q; want spawn-failed carrying delivery_unsupported and its channel\n--- stdout ---\n%s\n--- stderr ---\n%s",
+	if res.FailureMode != "spawn-failed" || !strings.Contains(res.Error, "prompt adaptation denied (delivery_unsupported, channel=") {
+		t.Fatalf("failureMode=%q error=%q; want spawn-failed carrying the delivery_unsupported denial and its channel\n--- stdout ---\n%s\n--- stderr ---\n%s",
 			res.FailureMode, res.Error, stdout, stderr)
 	}
-	if r := f.agy.report(t); len(r.Prompts) != 0 {
-		t.Errorf("the program received %d prompts; want none", len(r.Prompts))
+	// The program is stopped first and nothing is retried: one launch only,
+	// which never got past initialize.
+	all := f.agy.reports(t)
+	if len(all) != 1 {
+		t.Fatalf("launches of the program = %d; want exactly one (a refusal is never retried)", len(all))
+	}
+	if got := strings.Join(all[0].Methods, ","); got != "initialize" {
+		t.Errorf("protocol methods = %s; want initialize only", got)
+	}
+	if len(all[0].Prompts) != 0 {
+		t.Errorf("the program received %d prompts; want none", len(all[0].Prompts))
+	}
+	if !waitProcessGone(all[0].PID, 10*time.Second) {
+		t.Errorf("the program (pid %d) is still running after the refusal", all[0].PID)
 	}
 }
 
-// TestAntigravityHarnessSmoke_StubAgent_Steer sends a second prompt during a
-// turn. Steering has three outcomes with fixed notice phrases: delivered,
+// TestAntigravityHarnessSmoke_StubAgent_Steer sends a second prompt into a
+// turn that is still running and expects the program to answer it within the
+// same turn. Steering has three outcomes with fixed notice phrases: delivered,
 // "message not delivered" and "message delivery unknown"; this case drives the
 // delivered one.
 func TestAntigravityHarnessSmoke_StubAgent_Steer(t *testing.T) {
-	declineUntil(t, "waits for steering the running turn in the Antigravity adapter and a way to deliver it during an `agent run` turn")
+	declineUntil(t, "waits for an `agent run` input that delivers a message into a running turn: the only mid-turn injection is the token-budget wrap-up, which needs token counts the program never reports, and steering after a turn ends is the wake covered by the Resume case")
 	f := setupAntigravityFixture(t, "steer", "steer")
 
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
@@ -553,12 +609,60 @@ func TestAntigravityHarnessSmoke_StubAgent_Steer(t *testing.T) {
 	}
 }
 
-// TestAntigravityHarnessSmoke_StubAgent_Resume starts a second session from
-// the first one's stored program session id and expects a load, not a new
-// session.
+// TestAntigravityHarnessSmoke_StubAgent_Resume: the session's turn ends
+// without the work it owes, so the runner steers it. The program advertises
+// session loading, so the runner wakes the session by resume: a second launch
+// loads the stored program session and prompts it with the directive.
 func TestAntigravityHarnessSmoke_StubAgent_Resume(t *testing.T) {
-	declineUntil(t, "waits for session resume in the Antigravity adapter (it declares no resume yet)")
 	f := setupAntigravityFixture(t, "resume", "resume")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
+	defer cancel()
+	res, stdout, stderr := f.run(t, ctx)
+	if res.Status != "completed" {
+		t.Fatalf("status = %q (failureMode=%q error=%q); want completed\n--- stdout ---\n%s\n--- stderr ---\n%s",
+			res.Status, res.FailureMode, res.Error, stdout, stderr)
+	}
+	if !res.SteeringTriggered {
+		t.Errorf("steeringTriggered = false; the runner should have steered the session")
+	}
+	all := f.agy.reports(t)
+	t.Logf("launches of the program: %d", len(all))
+	if len(all) < 2 {
+		t.Fatalf("launches of the program = %d; want the session and its wake", len(all))
+	}
+	if got := strings.Join(all[0].Methods, ","); got != "initialize,session/new,session/prompt" {
+		t.Errorf("first launch methods = %s; want initialize,session/new,session/prompt", got)
+	}
+	wake := all[1]
+	if got := strings.Join(wake.Methods, ","); got != "initialize,session/load,session/prompt" {
+		t.Errorf("wake launch methods = %s; want initialize,session/load,session/prompt (a load, not a new session)", got)
+	}
+	assertLaunchForm(t, wake)
+	if len(wake.Prompts) != 1 {
+		t.Errorf("prompts the wake received = %d; want one (the directive)", len(wake.Prompts))
+	}
+	// The program saw the stored session id: it names the one the first
+	// launch created.
+	if !strings.Contains(res.Summary, "resumed fake-session-1") {
+		t.Errorf("summary = %q; want the resumed turn's answer naming the stored session", res.Summary)
+	}
+	for _, r := range all {
+		if !waitProcessGone(r.PID, 10*time.Second) {
+			t.Errorf("launch (pid %d) is still running after the session ended", r.PID)
+		}
+	}
+}
+
+// TestAntigravityHarnessSmoke_StubAgent_WakeWithoutSessionLoading: the same
+// steering when the program does not advertise session loading. The wake is
+// refused and the session's own result stands. Whether the refusal costs a
+// second launch (to ask the program again what it supports) or none is runner
+// policy, so the case holds under both: there is at most one later launch,
+// and if there is one it got initialize only, was never prompted, has the
+// session form, and is gone.
+func TestAntigravityHarnessSmoke_StubAgent_WakeWithoutSessionLoading(t *testing.T) {
+	f := setupAntigravityFixture(t, "nowake", "turn")
 
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
 	defer cancel()
@@ -566,10 +670,23 @@ func TestAntigravityHarnessSmoke_StubAgent_Resume(t *testing.T) {
 	if res.Status != "completed" {
 		t.Fatalf("status = %q; want completed\n--- stdout ---\n%s\n--- stderr ---\n%s", res.Status, stdout, stderr)
 	}
-	r := f.agy.report(t)
-	if got := strings.Join(r.Methods, ","); got != "initialize,session/load,session/prompt" {
-		t.Fatalf("protocol methods = %s; want initialize,session/load,session/prompt", got)
+	all := f.agy.reports(t)
+	t.Logf("launches of the program: %d", len(all))
+	if len(all) < 1 || len(all) > 2 {
+		t.Fatalf("launches of the program = %d; want the session's own launch and at most one later launch", len(all))
 	}
+	if got := strings.Join(all[0].Methods, ","); got != "initialize,session/new,session/prompt" {
+		t.Errorf("first launch methods = %s; want initialize,session/new,session/prompt", got)
+	}
+	for _, later := range all[1:] {
+		if got := strings.Join(later.Methods, ","); got != "initialize" {
+			t.Errorf("later launch methods = %s; want initialize only (no load without the capability)", got)
+		}
+		if len(later.Argv) == 0 || later.Argv[0] != "acp" {
+			t.Errorf("later launch argv = %v; want the session form", later.Argv)
+		}
+	}
+	assertLaterLaunches(t, f)
 }
 
 // TestAntigravityHarnessSmoke_StubAgent_UsageReading expects the usage read
