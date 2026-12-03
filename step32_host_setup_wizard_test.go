@@ -239,7 +239,12 @@ func TestHostSetupWizardGuidance(t *testing.T) {
 
 	cursor := 0
 	for i, prompt := range hostSetupPrompts {
+		waitStart := time.Now()
 		next, ok := waitWizardMarker(output, prompt.marker, cursor, wizardPromptWait)
+		// TEMPORARY (revert): record slow prompts for the repeat run.
+		if waited := time.Since(waitStart); waited > time.Second {
+			t.Logf("TEMPORARY slow prompt %d/%d %q: %s", i+1, len(hostSetupPrompts), prompt.marker, waited.Round(time.Millisecond))
+		}
 		if !ok {
 			transcript := output.snapshot()
 			// Setup reports a native check that ran out of time apart from
