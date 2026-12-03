@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -109,6 +110,165 @@ func waitWatchScreen(c *watchCapture, predicate func([]string) bool) ([]string, 
 			return watchScreen(c.snapshot(), c.columns), false
 		}
 	}
+}
+
+// watchCheck collects what one look at the screen found wrong, worded as the
+// test reports it.
+type watchCheck struct {
+	errors []string
+	fatal  string
+}
+
+// Errorf records a problem after which the check goes on.
+func (c *watchCheck) Errorf(format string, args ...any) {
+	c.errors = append(c.errors, fmt.Sprintf(format, args...))
+}
+
+// Fatalf records a problem after which the check cannot go on; the check
+// returns right after calling it.
+func (c *watchCheck) Fatalf(format string, args ...any) {
+	c.fatal = fmt.Sprintf(format, args...)
+}
+
+func (c *watchCheck) passed() bool { return len(c.errors) == 0 && c.fatal == "" }
+
+// waitWatchChecked waits until check finds nothing wrong with the screen and
+// returns that screen. The program writes a frame at once, but a terminal read
+// can deliver part of it, so a screen that already shows what a wait looks for
+// may still lack rows painted after it (the help line under the cards, the
+// last line of an overlay). Every assertion on a screen therefore lives in the
+// check of the wait that produced it, and runs on every screen until all of
+// them hold. When the 8 s limit passes first, the check runs once more on the
+// last screen and reports what it finds: each Errorf as a test error, then a
+// Fatalf, if any, stops the test.
+func waitWatchChecked(t *testing.T, c *watchCapture, check func(r *watchCheck, lines []string)) []string {
+	t.Helper()
+	lines, ok := waitWatchScreen(c, func(lines []string) bool {
+		var r watchCheck
+		check(&r, lines)
+		return r.passed()
+	})
+	if ok {
+		return lines
+	}
+	var r watchCheck
+	check(&r, lines)
+	for _, problem := range r.errors {
+		t.Error(problem)
+	}
+	if r.fatal != "" {
+		t.Fatal(r.fatal)
+	}
+	return lines
+}
+
+// The fleet fixture's two sessions; cards are named by issue id.
+const watchIssueA, watchIssueB = "FIX-101", "FIX-202"
+
+// watchFleetView is what the first fleet screen establishes for the steps
+// after it: where the two cards sit and the row of the stream pane's title.
+type watchFleetView struct {
+	alpha, beta watchCardView
+	title       int
+}
+
+// checkWatchFleet reads the first fleet screen (every session, --all): both
+// cards on one grid row, the header, the help line and the stream title row.
+func checkWatchFleet(r *watchCheck, lines []string, host string) watchFleetView {
+	alpha, foundA := watchCardAt(lines, watchIssueA)
+	beta, foundB := watchCardAt(lines, watchIssueB)
+	if !foundA || !foundB {
+		r.Fatalf("fleet view never rendered: %q", lines)
+		return watchFleetView{}
+	}
+	if alpha.Row != beta.Row || alpha.Col >= beta.Col {
+		r.Fatalf("cards from separate projects did not flow across one grid row: alpha=(%d,%d) beta=(%d,%d) screen=%q", alpha.Row, alpha.Col, beta.Row, beta.Col, lines)
+		return watchFleetView{}
+	}
+	for _, tc := range []struct {
+		name    string
+		card    watchCardView
+		context string
+	}{{watchIssueA, alpha, "alpha · development"}, {watchIssueB, beta, "beta · qa"}} {
+		if tc.card.Rows[1] != tc.context || tc.card.Rows[2] != "mini · fx" {
+			r.Errorf("card %s project/model rows = %q / %q, want %q / %q", tc.name, tc.card.Rows[1], tc.card.Rows[2], tc.context, "mini · fx")
+		}
+	}
+	if !strings.Contains(lines[0], host) || strings.Contains(lines[0], "all projects") || strings.HasPrefix(strings.TrimSpace(lines[0]), "donmai") {
+		r.Fatalf("fleet header did not lead with host: %q", lines[0])
+		return watchFleetView{}
+	}
+	if watchRow(lines, "2 running") != 0 {
+		r.Errorf("fleet header omitted the session count: %q", lines[0])
+	}
+	// The host's session slots render as the capacity strip: host active
+	// sessions over its maximum.
+	if watchRow(lines, "cap 2 / 8") != 0 {
+		r.Errorf("fleet header omitted the host's session slots (capacity strip \"cap 2 / 8\"): %q", lines[0])
+	}
+	// The footer is one line truncated to the terminal width. It always
+	// leads with the "? help" anchor, and the "?" overlay lists every
+	// control, including the ones the footer drops at this width. The
+	// selection and split keys this step presses fit in the footer.
+	footer := lines[watchRows-1]
+	if !strings.HasPrefix(strings.TrimSpace(footer), "? help") {
+		r.Errorf("help line does not lead with the \"? help\" anchor: %q", footer)
+	}
+	for _, key := range []string{"jk select", "enter detail", "[ ] split", "0 reset"} {
+		if !strings.Contains(footer, key) {
+			r.Errorf("help line missing %q: %q", key, footer)
+		}
+	}
+	if !alpha.Selected() || !beta.Unselected() {
+		r.Fatalf("the first card should open selected, with a heavy frame and ▸ (corner %q marker %q), the second plain (corner %q marker %q)", alpha.Corner, alpha.Marker, beta.Corner, beta.Marker)
+		return watchFleetView{}
+	}
+	title := watchPaneTitleRow(lines)
+	if title < 0 {
+		r.Fatalf("fleet view has no stream title row: %q", lines)
+		return watchFleetView{}
+	}
+	return watchFleetView{alpha: alpha, beta: beta, title: title}
+}
+
+// waitWatchFleet waits for a complete first fleet screen (see
+// checkWatchFleet) and returns what it established and the screen itself.
+func waitWatchFleet(t *testing.T, c *watchCapture, host string) (watchFleetView, []string) {
+	t.Helper()
+	var view watchFleetView
+	lines := waitWatchChecked(t, c, func(r *watchCheck, lines []string) {
+		view = checkWatchFleet(r, lines, host)
+	})
+	return view, lines
+}
+
+// checkWatchHelpOverlay reads the keyboard help overlay. It documents every
+// key the fleet step presses, quit included, and the tail key the footer
+// drops at the fixture's width.
+func checkWatchHelpOverlay(r *watchCheck, help []string) {
+	if watchRow(help, "keyboard help") < 0 {
+		r.Fatalf("? did not open the keyboard help overlay: %q", help)
+		return
+	}
+	for _, control := range []string{
+		"select a session card",
+		"show the selected session detail",
+		"move the cards/stream split",
+		"reset the split to 50/50",
+		"jump to the stream tail",
+		"quit the dashboard (sessions keep running)",
+	} {
+		if watchRow(help, control) < 0 {
+			r.Errorf("keyboard help overlay missing %q: %q", control, help)
+		}
+	}
+}
+
+// waitWatchHelpOverlay waits for a complete keyboard help overlay; see
+// checkWatchHelpOverlay.
+func waitWatchHelpOverlay(t *testing.T, c *watchCapture) []string {
+	t.Helper()
+	return waitWatchChecked(t, c, checkWatchHelpOverlay)
 }
 
 // The identity assertions require the full host and optional project label.
@@ -250,7 +410,7 @@ func TestHostWatchLayoutFromCompiledCLI(t *testing.T) {
 		WorkType     string `json:"workType"`
 	}
 	// Cards are named by issue id, so the fixture sessions carry one.
-	const issueA, issueB = "FIX-101", "FIX-202"
+	const issueA, issueB = watchIssueA, watchIssueB
 	sessions := []handle{
 		{SessionID: "watch-a-0001", IssueID: issueA, PID: 9101, State: "running", AcceptedAt: "2026-09-28T00:00:00Z", WorktreePath: filepath.Join(root, "sessions", "watch-a-0001"), ProjectName: "alpha", Repository: "fixture/alpha", Harness: "fx", Model: "mini", Provider: "local", WorkType: "development"},
 		{SessionID: "watch-b-0002", IssueID: issueB, PID: 9102, State: "running", AcceptedAt: "2026-09-28T00:00:00Z", WorktreePath: filepath.Join(root, "sessions", "watch-b-0002"), ProjectName: "beta", Repository: "fixture/beta", Harness: "fx", Model: "mini", Provider: "local", WorkType: "qa"},
@@ -315,43 +475,43 @@ func TestHostWatchLayoutFromCompiledCLI(t *testing.T) {
 		for _, tc := range tests {
 			t.Run(tc.name, func(t *testing.T) {
 				_, capture, quit := startWatchPTY(t, binary, cwd, home, daemon.URL, tc.columns, tc.args...)
-				lines, ok := waitWatchScreen(capture, func(lines []string) bool {
-					return watchRow(lines, issueA) >= 0 && watchRow(lines, tc.running) >= 0
-				})
-				if !ok {
-					t.Fatalf("host header and session did not render at width %d: %q", tc.columns, lines[:3])
-				}
-				header := strings.TrimSpace(lines[0])
-				if !strings.HasPrefix(header, visibleHostPrefix) {
-					t.Errorf("width %d header lost visible host prefix %q: %q", tc.columns, visibleHostPrefix, lines[0])
-				}
-				if got := len([]rune(lines[0])); got > tc.columns {
-					t.Errorf("width %d header occupies %d cells: %q", tc.columns, got, lines[0])
-				}
-				if watchRow(lines, tc.running) != 0 {
-					t.Errorf("width %d header lost the primary running counter from row zero: %q", tc.columns, lines[:3])
-				}
-				queueRow := watchRow(lines, "queue 0")
 				queueFits := watchQueueFitsCompleteHost(host, tc.columns)
 				t.Logf("queue capacity witness: host_cells=%d width=%d queue_fits=%t", len(host), tc.columns, queueFits)
-				if queueFits && queueRow != 0 {
-					t.Errorf("width %d header omitted queue counter despite complete host and primary/queue counters fitting: %q", tc.columns, lines[:3])
-				}
-				if !queueFits && queueRow >= 0 {
-					t.Errorf("width %d header showed queue counter although complete host and primary/queue counters do not fit: row=%d screen=%q", tc.columns, queueRow, lines[:3])
-				}
-				for row, line := range lines[1:] {
-					if strings.Contains(line, "uptime") || strings.Contains(line, "v0.72.26") || strings.Contains(line, "72.26") {
-						t.Errorf("width %d header continued onto viewport row %d: %q", tc.columns, row+1, line)
+				waitWatchChecked(t, capture, func(r *watchCheck, lines []string) {
+					if watchRow(lines, issueA) < 0 || watchRow(lines, tc.running) < 0 {
+						r.Fatalf("host header and session did not render at width %d: %q", tc.columns, lines[:3])
+						return
 					}
-				}
-				if tc.fullHeader {
-					for _, field := range []string{host, "fixture/alpha", "queue 0", "uptime", "v0.72.26"} {
-						if !strings.Contains(lines[0], field) {
-							t.Errorf("fitting width %d header omitted %q: %q", tc.columns, field, lines[0])
+					header := strings.TrimSpace(lines[0])
+					if !strings.HasPrefix(header, visibleHostPrefix) {
+						r.Errorf("width %d header lost visible host prefix %q: %q", tc.columns, visibleHostPrefix, lines[0])
+					}
+					if got := len([]rune(lines[0])); got > tc.columns {
+						r.Errorf("width %d header occupies %d cells: %q", tc.columns, got, lines[0])
+					}
+					if watchRow(lines, tc.running) != 0 {
+						r.Errorf("width %d header lost the primary running counter from row zero: %q", tc.columns, lines[:3])
+					}
+					queueRow := watchRow(lines, "queue 0")
+					if queueFits && queueRow != 0 {
+						r.Errorf("width %d header omitted queue counter despite complete host and primary/queue counters fitting: %q", tc.columns, lines[:3])
+					}
+					if !queueFits && queueRow >= 0 {
+						r.Errorf("width %d header showed queue counter although complete host and primary/queue counters do not fit: row=%d screen=%q", tc.columns, queueRow, lines[:3])
+					}
+					for row, line := range lines[1:] {
+						if strings.Contains(line, "uptime") || strings.Contains(line, "v0.72.26") || strings.Contains(line, "72.26") {
+							r.Errorf("width %d header continued onto viewport row %d: %q", tc.columns, row+1, line)
 						}
 					}
-				}
+					if tc.fullHeader {
+						for _, field := range []string{host, "fixture/alpha", "queue 0", "uptime", "v0.72.26"} {
+							if !strings.Contains(lines[0], field) {
+								r.Errorf("fitting width %d header omitted %q: %q", tc.columns, field, lines[0])
+							}
+						}
+					}
+				})
 				quit()
 			})
 		}
@@ -361,28 +521,29 @@ func TestHostWatchLayoutFromCompiledCLI(t *testing.T) {
 	}
 	t.Run("default project scope", func(t *testing.T) {
 		terminal, capture, quit := startWatchPTY(t, binary, cwd, home, daemon.URL, watchFixtureColumns(host, "fixture/alpha"))
-		lines, ok := waitWatchScreen(capture, func(lines []string) bool {
-			_, found := watchCardAt(lines, issueA)
-			return found && watchRow(lines, "1 running") >= 0
-		})
-		if !ok {
-			t.Fatalf("default scope never rendered: %q", lines)
-		}
-		if !strings.Contains(lines[0], host) || !strings.Contains(lines[0], "fixture/alpha") || strings.HasPrefix(strings.TrimSpace(lines[0]), "donmai") {
-			t.Fatalf("header did not lead with host and scoped project: %q", lines[0])
-		}
-		if _, other := watchCardAt(lines, issueB); other || watchRow(lines, "beta · qa") >= 0 {
-			t.Fatalf("default scope included other project: %q", lines)
-		}
-		card, _ := watchCardAt(lines, issueA)
-		for row, want := range map[int]string{1: "alpha · development", 2: "mini · fx", 4: "activity not reported"} {
-			if card.Rows[row] != want {
-				t.Errorf("session card row %d = %q, want %q: %q", row, card.Rows[row], want, card.Rows)
+		waitWatchChecked(t, capture, func(r *watchCheck, lines []string) {
+			card, found := watchCardAt(lines, issueA)
+			if !found || watchRow(lines, "1 running") < 0 {
+				r.Fatalf("default scope never rendered: %q", lines)
+				return
 			}
-		}
-		if !strings.HasPrefix(card.Rows[3], "running") {
-			t.Errorf("session card state row = %q, want it to start with running", card.Rows[3])
-		}
+			if !strings.Contains(lines[0], host) || !strings.Contains(lines[0], "fixture/alpha") || strings.HasPrefix(strings.TrimSpace(lines[0]), "donmai") {
+				r.Fatalf("header did not lead with host and scoped project: %q", lines[0])
+				return
+			}
+			if _, other := watchCardAt(lines, issueB); other || watchRow(lines, "beta · qa") >= 0 {
+				r.Fatalf("default scope included other project: %q", lines)
+				return
+			}
+			for row, want := range map[int]string{1: "alpha · development", 2: "mini · fx", 4: "activity not reported"} {
+				if card.Rows[row] != want {
+					r.Errorf("session card row %d = %q, want %q: %q", row, card.Rows[row], want, card.Rows)
+				}
+			}
+			if !strings.HasPrefix(card.Rows[3], "running") {
+				r.Errorf("session card state row = %q, want it to start with running", card.Rows[3])
+			}
+		})
 		// A card keeps to the essentials; the endpoint surface and the tool
 		// count are reachable in the selected session's detail.
 		if _, err := terminal.Write([]byte("\r")); err != nil {
@@ -393,70 +554,17 @@ func TestHostWatchLayoutFromCompiledCLI(t *testing.T) {
 		if _, err := terminal.Write([]byte("\x1b")); err != nil {
 			t.Fatal(err)
 		}
-		if closed, ok := waitWatchScreen(capture, func(next []string) bool {
-			_, open := watchDetailID(next)
-			return !open && watchPaneTitleRow(next) >= 0
-		}); !ok {
-			t.Fatalf("escape did not return the detail pane to the session stream: %q", closed)
-		}
+		waitWatchChecked(t, capture, func(r *watchCheck, closed []string) {
+			if _, open := watchDetailID(closed); open || watchPaneTitleRow(closed) < 0 {
+				r.Fatalf("escape did not return the detail pane to the session stream: %q", closed)
+			}
+		})
 		quit()
 	})
 	t.Run("fleet grid split and selection", func(t *testing.T) {
 		terminal, capture, quit := startWatchPTY(t, binary, cwd, home, daemon.URL, watchFixtureColumns(host, ""), "--all")
-		lines, ok := waitWatchScreen(capture, func(lines []string) bool {
-			_, foundA := watchCardAt(lines, issueA)
-			_, foundB := watchCardAt(lines, issueB)
-			return foundA && foundB
-		})
-		if !ok {
-			t.Fatalf("fleet view never rendered: %q", lines)
-		}
-		alpha, _ := watchCardAt(lines, issueA)
-		beta, _ := watchCardAt(lines, issueB)
-		if alpha.Row != beta.Row || alpha.Col >= beta.Col {
-			t.Fatalf("cards from separate projects did not flow across one grid row: alpha=(%d,%d) beta=(%d,%d) screen=%q", alpha.Row, alpha.Col, beta.Row, beta.Col, lines)
-		}
-		for _, tc := range []struct {
-			name    string
-			card    watchCardView
-			context string
-		}{{issueA, alpha, "alpha · development"}, {issueB, beta, "beta · qa"}} {
-			if tc.card.Rows[1] != tc.context || tc.card.Rows[2] != "mini · fx" {
-				t.Errorf("card %s project/model rows = %q / %q, want %q / %q", tc.name, tc.card.Rows[1], tc.card.Rows[2], tc.context, "mini · fx")
-			}
-		}
-		if !strings.Contains(lines[0], host) || strings.Contains(lines[0], "all projects") || strings.HasPrefix(strings.TrimSpace(lines[0]), "donmai") {
-			t.Fatalf("fleet header did not lead with host: %q", lines[0])
-		}
-		if watchRow(lines, "2 running") != 0 {
-			t.Errorf("fleet header omitted the session count: %q", lines[0])
-		}
-		// The host's session slots render as the capacity strip: host active
-		// sessions over its maximum.
-		if watchRow(lines, "cap 2 / 8") != 0 {
-			t.Errorf("fleet header omitted the host's session slots (capacity strip \"cap 2 / 8\"): %q", lines[0])
-		}
-		// The footer is one line truncated to the terminal width. It always
-		// leads with the "? help" anchor, and the "?" overlay lists every
-		// control, including the ones the footer drops at this width. The
-		// selection and split keys this step presses fit in the footer.
-		footer := lines[watchRows-1]
-		if !strings.HasPrefix(strings.TrimSpace(footer), "? help") {
-			t.Errorf("help line does not lead with the \"? help\" anchor: %q", footer)
-		}
-		for _, key := range []string{"jk select", "enter detail", "[ ] split", "0 reset"} {
-			if !strings.Contains(footer, key) {
-				t.Errorf("help line missing %q: %q", key, footer)
-			}
-		}
-		if !alpha.Selected() || !beta.Unselected() {
-			t.Fatalf("the first card should open selected, with a heavy frame and ▸ (corner %q marker %q), the second plain (corner %q marker %q)", alpha.Corner, alpha.Marker, beta.Corner, beta.Marker)
-		}
-
-		initial := watchPaneTitleRow(lines)
-		if initial < 0 {
-			t.Fatalf("fleet view has no stream title row: %q", lines)
-		}
+		fleet, _ := waitWatchFleet(t, capture, host)
+		alpha, beta, initial := fleet.alpha, fleet.beta, fleet.title
 		press := func(key string) {
 			t.Helper()
 			if _, err := terminal.Write([]byte(key)); err != nil {
@@ -465,40 +573,20 @@ func TestHostWatchLayoutFromCompiledCLI(t *testing.T) {
 		}
 		waitPane := func(what string, ok func(row int) bool) {
 			t.Helper()
-			screen, found := waitWatchScreen(capture, func(next []string) bool {
-				row := watchPaneTitleRow(next)
-				return row >= 0 && ok(row)
-			})
-			if !found {
-				raw := capture.snapshot()
-				if len(raw) > 600 {
-					raw = raw[len(raw)-600:]
+			waitWatchChecked(t, capture, func(r *watchCheck, next []string) {
+				if row := watchPaneTitleRow(next); row < 0 || !ok(row) {
+					raw := capture.snapshot()
+					if len(raw) > 600 {
+						raw = raw[len(raw)-600:]
+					}
+					r.Fatalf("%s: stream title row is %d, was %d initially; raw tail=%q", what, row, initial, raw)
 				}
-				t.Fatalf("%s: stream title row is %d, was %d initially; raw tail=%q", what, watchPaneTitleRow(screen), initial, raw)
-			}
+			})
 		}
-		// "?" opens the keyboard help overlay. It documents every key this step
-		// presses, quit included, and the tail key the footer drops at this
-		// width; "?" again closes it and leaves the layout as it was.
+		// "?" opens the keyboard help overlay; "?" again closes it and leaves
+		// the layout as it was.
 		press("?")
-		help, opened := waitWatchScreen(capture, func(next []string) bool {
-			return watchRow(next, "keyboard help") >= 0
-		})
-		if !opened {
-			t.Fatalf("? did not open the keyboard help overlay: %q", help)
-		}
-		for _, control := range []string{
-			"select a session card",
-			"show the selected session detail",
-			"move the cards/stream split",
-			"reset the split to 50/50",
-			"jump to the stream tail",
-			"quit the dashboard (sessions keep running)",
-		} {
-			if watchRow(help, control) < 0 {
-				t.Errorf("keyboard help overlay missing %q: %q", control, help)
-			}
-		}
+		waitWatchHelpOverlay(t, capture)
 		press("?")
 		waitPane("closing the keyboard help did not restore the stream pane", func(row int) bool { return row == initial })
 		// ] gives the grid more rows, so the stream title moves down; [ moves
@@ -513,19 +601,18 @@ func TestHostWatchLayoutFromCompiledCLI(t *testing.T) {
 		waitPane("split reset did not restore the stream pane", func(row int) bool { return row == initial })
 
 		press("j")
-		var movedA, movedB watchCardView
-		if screen, ok := waitWatchScreen(capture, func(next []string) bool {
-			var foundA, foundB bool
-			movedA, foundA = watchCardAt(next, issueA)
-			movedB, foundB = watchCardAt(next, issueB)
-			return foundA && foundB && movedA.Unselected() && movedB.Selected()
-		}); !ok {
-			t.Fatalf("heavy frame and ▸ did not move to the second card: %q", screen[1:4])
-		}
-		// Selection changes the frame, never a card's place.
-		if movedA.Row != alpha.Row || movedA.Col != alpha.Col || movedB.Row != beta.Row || movedB.Col != beta.Col {
-			t.Errorf("selection moved a card: alpha (%d,%d)->(%d,%d) beta (%d,%d)->(%d,%d)", alpha.Row, alpha.Col, movedA.Row, movedA.Col, beta.Row, beta.Col, movedB.Row, movedB.Col)
-		}
+		waitWatchChecked(t, capture, func(r *watchCheck, screen []string) {
+			movedA, foundA := watchCardAt(screen, issueA)
+			movedB, foundB := watchCardAt(screen, issueB)
+			if !foundA || !foundB || !movedA.Unselected() || !movedB.Selected() {
+				r.Fatalf("heavy frame and ▸ did not move to the second card: %q", screen[1:4])
+				return
+			}
+			// Selection changes the frame, never a card's place.
+			if movedA.Row != alpha.Row || movedA.Col != alpha.Col || movedB.Row != beta.Row || movedB.Col != beta.Col {
+				r.Errorf("selection moved a card: alpha (%d,%d)->(%d,%d) beta (%d,%d)->(%d,%d)", alpha.Row, alpha.Col, movedA.Row, movedA.Col, beta.Row, beta.Col, movedB.Row, movedB.Col)
+			}
+		})
 		quit()
 	})
 	callsMu.Lock()
