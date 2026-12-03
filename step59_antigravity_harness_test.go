@@ -21,10 +21,14 @@ package smokes
 //
 // The adapter drives one Headless turn: spawn, prompt, streamed updates,
 // cancel on stop, one terminal event, typed quota and suspension conditions,
-// sign-in required, and permission requests refused below the bypass level.
-// Those are asserted here. Steering, resume and usage reading are not in the
-// runner yet; each has a named test that declines with the one capability it
-// waits for, and turns on by removing that decline.
+// sign-in required, permission requests refused below the bypass level, and
+// the wake by resume after a turn that ended without its work. Those are
+// asserted here. Steering a running turn is not reachable through `agent run`
+// yet; its named test declines with the one capability it waits for, and
+// turns on by removing that decline. Usage reading is not an `agent run`
+// surface at all: the daemon runs the usage form, and
+// step60_antigravity_daemon_slot_test.go asserts it through the daemon's
+// local control API.
 
 import (
 	"context"
@@ -589,7 +593,7 @@ func TestAntigravityHarnessSmoke_StubAgent_MissingCapabilityTypedRefusal(t *test
 // "message not delivered" and "message delivery unknown"; this case drives the
 // delivered one.
 func TestAntigravityHarnessSmoke_StubAgent_Steer(t *testing.T) {
-	declineUntil(t, "waits for an `agent run` input that delivers a message into a running turn: the only mid-turn injection is the token-budget wrap-up, which needs token counts the program never reports, and steering after a turn ends is the wake covered by the Resume case")
+	declineUntil(t, "waits for an `agent run` input that delivers a message into a running turn: the only mid-turn injection is the token-budget wrap-up, which needs token counts the program never reports; messages pushed to a running session are buffered and delivered only after its turn ends, which is the wake covered by the Resume case")
 	f := setupAntigravityFixture(t, "steer", "steer")
 
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
@@ -687,25 +691,4 @@ func TestAntigravityHarnessSmoke_StubAgent_WakeWithoutSessionLoading(t *testing.
 		}
 	}
 	assertLaterLaunches(t, f)
-}
-
-// TestAntigravityHarnessSmoke_StubAgent_UsageReading expects the usage read
-// to run exactly the documented command form. The adapter reads usage today
-// only through its Go interface; no `agent run` surface reaches it.
-func TestAntigravityHarnessSmoke_StubAgent_UsageReading(t *testing.T) {
-	for _, script := range []string{"usage-valid", "usage-garbage"} {
-		t.Run(script, func(t *testing.T) {
-			declineUntil(t, "waits for a runner surface that reads usage (the adapter offers it only as a Go interface)")
-			f := setupAntigravityFixture(t, script, script)
-
-			ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
-			defer cancel()
-			f.run(t, ctx)
-			r := f.agy.report(t)
-			want := []string{"-p", "/usage", "--output-format", "json"}
-			if strings.Join(r.Argv, " ") != strings.Join(want, " ") {
-				t.Fatalf("program argv = %q; want exactly the documented usage form %q", r.Argv, want)
-			}
-		})
-	}
 }
