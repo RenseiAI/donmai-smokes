@@ -197,8 +197,8 @@ func TestAntigravityDaemonSlot(t *testing.T) {
 				// A periodic interval is set: it must not read at start either.
 				l.start(slotYAML(l.agy.program(), "    usageReadIntervalSeconds: 300\n", ""))
 				time.Sleep(antigravitySlotSettle)
-				if n := l.runs(); n != 1 {
-					t.Fatalf("RED-PROOF the program ran %d times at daemon start; want 1\n%s", n, l.logs.String())
+				if n := l.runs(); n != 0 {
+					t.Fatalf("the program ran %d times at daemon start; want 0\n%s", n, l.logs.String())
 				}
 				l.read()
 				if n := l.runs(); n != 0 {
@@ -253,8 +253,8 @@ func TestAntigravityDaemonSlot(t *testing.T) {
 					t.Errorf("persisted refusal = %s (%v); want condition %s", raw, err, tc.condition)
 				}
 				res = l.scan(false)
-				if n := l.runs(); n != 2 {
-					t.Fatalf("RED-PROOF a plain local rescan ran a refused account's program: %d runs in all; want 2", n)
+				if n := l.runs(); n != 1 {
+					t.Fatalf("a plain local rescan ran a refused account's program: %d runs in all; want 1", n)
 				}
 				l.assertRefused(res)
 			})
@@ -274,8 +274,8 @@ func TestAntigravityDaemonSlot(t *testing.T) {
 		// The program refused again: the refusal stands.
 		l.assertRefused(res)
 		res = l.scan(true)
-		if n := l.runs(); n != 2 {
-			t.Fatalf("RED-PROOF a second retry inside five minutes ran the program: %d runs in all; want 2", n)
+		if n := l.runs(); n != 1 {
+			t.Fatalf("a second retry inside five minutes ran the program: %d runs in all; want 1", n)
 		}
 		l.assertRefused(res)
 	})
@@ -293,8 +293,8 @@ func TestAntigravityDaemonSlot(t *testing.T) {
 		// the last program start are persisted in the state home.
 		l.restart(yaml)
 		res := l.scan(false)
-		if n := l.runs(); n != 2 {
-			t.Fatalf("RED-PROOF a plain rescan after a restart ran a refused account's program: %d runs in all; want 2", n)
+		if n := l.runs(); n != 1 {
+			t.Fatalf("a plain rescan after a restart ran a refused account's program: %d runs in all; want 1", n)
 		}
 		l.assertRefused(res)
 		// A retry inside five minutes of the refusing read does not run
@@ -316,8 +316,8 @@ func TestAntigravityDaemonSlot(t *testing.T) {
 		l.start(slotYAML(l.agy.program(), "", disabled))
 		for _, retry := range []bool{true, false} {
 			res := l.scan(retry)
-			if n := l.runs(); n != 1 {
-				t.Fatalf("RED-PROOF a local scan (retryRefused=%v) of a disabled item ran the program %d times; want 1", retry, n)
+			if n := l.runs(); n != 0 {
+				t.Fatalf("a local scan (retryRefused=%v) of a disabled item ran the program %d times; want 0", retry, n)
 			}
 			it, mark, ok := res.antigravity()
 			if !ok {
@@ -353,8 +353,8 @@ func TestAntigravityDaemonSlot(t *testing.T) {
 			t.Fatalf("the scan ran the program %d times; want 1", n)
 		}
 		it, _, ok := res.antigravity()
-		if !ok || it.Readiness.State != "ready" || !slices.Equal(it.Readiness.Reasons, []string{"scan_timeout"}) {
-			t.Errorf("RED-PROOF hung item = %+v; want ready [scan_timeout]\n%s", it.Readiness, res.raw)
+		if !ok || it.Readiness.State != "unknown" || !slices.Equal(it.Readiness.Reasons, []string{"scan_timeout"}) {
+			t.Errorf("hung item = %+v; want unknown [scan_timeout]\n%s", it.Readiness, res.raw)
 		}
 		after := res.others()
 		if len(after) != len(before.others()) {
