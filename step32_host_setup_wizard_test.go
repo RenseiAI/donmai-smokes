@@ -50,8 +50,9 @@ var hostSetupPrompts = []wizardPrompt{
 }
 
 // wizardUnfinishedCheck is the text setup prints when a native CLI version or
-// login check reached no verdict within its time limit.
-const wizardUnfinishedCheck = "native check did not finish"
+// login check reached no verdict within its time limit, even after its one
+// retry, and no profile passed.
+const wizardUnfinishedCheck = "did not answer its version or login check in time"
 
 type wizardPTYOutput struct {
 	mu     sync.Mutex
