@@ -50,9 +50,13 @@ var hostSetupPrompts = []wizardPrompt{
 }
 
 // wizardPromptWait bounds how long the smoke waits for the next wizard
-// prompt. It is a liveness bound, not a speed assertion: between prompts
-// setup runs external programs (native CLI checks, git), and the first run
-// of a system tool on a fresh macOS runner can take several seconds.
+// prompt to appear, and nothing else. Between prompts setup runs external
+// programs (native CLI checks, then git to suggest a repository). On a
+// hosted macOS arm64 runner, 20 timed runs showed no prompt slower than
+// 1 s; in 20 earlier untimed runs, one cold first run passed the former
+// 5 s bound at the prompt that follows the git call, by an unknown amount
+// (the system git launcher's first run is the inferred cause). A wizard
+// that never prompts still fails here after this bound.
 const wizardPromptWait = 30 * time.Second
 
 // wizardUnfinishedCheck is the text setup prints when a native CLI version or
