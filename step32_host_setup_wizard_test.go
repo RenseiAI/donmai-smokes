@@ -49,6 +49,21 @@ var hostSetupPrompts = []wizardPrompt{
 	{"Count this installation? [y/N]", "n"},
 }
 
+// wizardPromptWait bounds how long the smoke waits for the next wizard
+// prompt to appear, and nothing else. Between prompts setup runs external
+// programs (native CLI checks, then git to suggest a repository). On a
+// hosted macOS arm64 runner, 20 timed runs showed no prompt slower than
+// 1 s; in 20 earlier untimed runs, one cold first run passed the former
+// 5 s bound at the prompt that follows the git call, by an unknown amount
+// (the system git launcher's first run is the inferred cause). A wizard
+// that never prompts still fails here after this bound.
+const wizardPromptWait = 30 * time.Second
+
+// wizardUnfinishedCheck is the text setup prints when a native CLI version or
+// login check reached no verdict within its time limit, even after its one
+// retry, and no profile passed.
+const wizardUnfinishedCheck = "did not answer its version or login check in time"
+
 type wizardPTYOutput struct {
 	mu     sync.Mutex
 	text   strings.Builder
@@ -228,9 +243,15 @@ func TestHostSetupWizardGuidance(t *testing.T) {
 
 	cursor := 0
 	for i, prompt := range hostSetupPrompts {
-		next, ok := waitWizardMarker(output, prompt.marker, cursor, 5*time.Second)
+		next, ok := waitWizardMarker(output, prompt.marker, cursor, wizardPromptWait)
 		if !ok {
-			t.Fatalf("wizard prompt %d/%d %q missing\ntranscript:\n%s", i+1, len(hostSetupPrompts), prompt.marker, output.snapshot())
+			transcript := output.snapshot()
+			// Setup reports a native check that ran out of time apart from
+			// "nothing installed and signed in"; name which one this was.
+			if strings.Contains(transcript, wizardUnfinishedCheck) {
+				t.Fatalf("wizard prompt %d/%d %q missing: a native CLI check did not finish within its time limit (the fixture is installed and signed in)\ntranscript:\n%s", i+1, len(hostSetupPrompts), prompt.marker, transcript)
+			}
+			t.Fatalf("wizard prompt %d/%d %q missing\ntranscript:\n%s", i+1, len(hostSetupPrompts), prompt.marker, transcript)
 		}
 		cursor = next
 		if _, err := fmt.Fprintln(terminal, prompt.answer); err != nil {
