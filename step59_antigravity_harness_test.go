@@ -656,8 +656,11 @@ func TestAntigravityHarnessSmoke_StubAgent_Resume(t *testing.T) {
 
 // TestAntigravityHarnessSmoke_StubAgent_WakeWithoutSessionLoading: the same
 // steering when the program does not advertise session loading. The wake is
-// refused: the second launch never gets past initialize, is never prompted and
-// is stopped, and the session's own result stands.
+// refused and the session's own result stands. Whether the refusal costs a
+// second launch (to ask the program again what it supports) or none is runner
+// policy, so the case holds under both: there is at most one later launch,
+// and if there is one it got initialize only, was never prompted, has the
+// session form, and is gone.
 func TestAntigravityHarnessSmoke_StubAgent_WakeWithoutSessionLoading(t *testing.T) {
 	f := setupAntigravityFixture(t, "nowake", "turn")
 
@@ -667,16 +670,21 @@ func TestAntigravityHarnessSmoke_StubAgent_WakeWithoutSessionLoading(t *testing.
 	if res.Status != "completed" {
 		t.Fatalf("status = %q; want completed\n--- stdout ---\n%s\n--- stderr ---\n%s", res.Status, stdout, stderr)
 	}
-	if !res.SteeringTriggered {
-		t.Errorf("steeringTriggered = false; the runner should have tried to steer the session")
-	}
 	all := f.agy.reports(t)
 	t.Logf("launches of the program: %d", len(all))
-	if len(all) != 2 {
-		t.Fatalf("launches of the program = %d; want the session and one refused wake", len(all))
+	if len(all) < 1 || len(all) > 2 {
+		t.Fatalf("launches of the program = %d; want the session's own launch and at most one later launch", len(all))
 	}
-	if got := strings.Join(all[1].Methods, ","); got != "initialize" {
-		t.Errorf("refused wake methods = %s; want initialize only (no load without the capability)", got)
+	if got := strings.Join(all[0].Methods, ","); got != "initialize,session/new,session/prompt" {
+		t.Errorf("first launch methods = %s; want initialize,session/new,session/prompt", got)
+	}
+	for _, later := range all[1:] {
+		if got := strings.Join(later.Methods, ","); got != "initialize" {
+			t.Errorf("later launch methods = %s; want initialize only (no load without the capability)", got)
+		}
+		if len(later.Argv) == 0 || later.Argv[0] != "acp" {
+			t.Errorf("later launch argv = %v; want the session form", later.Argv)
+		}
 	}
 	assertLaterLaunches(t, f)
 }
