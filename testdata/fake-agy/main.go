@@ -34,6 +34,19 @@
 //	suspended      a suspension notice as message text, then end_turn
 //	usage-valid    (headless -p /usage) a recognizable usage report
 //	usage-garbage  (headless -p /usage) output that is not a usage report
+//	usage-signin-required        (headless -p /usage) the sign-in required
+//	               error answer, exit 1
+//	usage-suspended              (headless -p /usage) the account suspended
+//	               error answer, exit 1
+//	usage-verification-required  (headless -p /usage) the account
+//	               verification required error answer, exit 1
+//	usage-subscription-required  (headless -p /usage) the subscription
+//	               required error answer, exit 1
+//	usage-hang     (headless -p /usage) starts one child process, records its
+//	               process id in the report, and never answers
+//
+// Every launch claims its own report file, so the number of report files is
+// the number of times the program was started.
 //
 // The shapes of the steer, resume and usage cases follow the protocol and the
 // documented command form; the real program's exact output for them has not
@@ -46,6 +59,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -69,6 +83,9 @@ type report struct {
 	// request, or "cancelled".
 	Permission   []string `json:"permission"`
 	Authenticate []string `json:"authenticate"`
+	// Children holds the process id of each process this launch started
+	// (the usage-hang case starts one).
+	Children []int `json:"children,omitempty"`
 }
 
 var watchedEnv = []string{
@@ -162,7 +179,23 @@ func (a *agent) headlessUsage() bool {
 	return p && format
 }
 
+// suspensionSentence is the provider's suspension notice.
+const suspensionSentence = "This service has been disabled in this account for violation of Terms of Service. Please submit an appeal to continue using this product."
+
+// usageErrors are the error answers of the usage form: what the program
+// prints, with exit status 1, when it refuses the read.
+var usageErrors = map[string]string{
+	"usage-signin-required":       `{"error":{"code":-32000,"message":"Authentication required"}}`,
+	"usage-suspended":             `{"error":{"code":403,"status":"PERMISSION_DENIED","message":"` + suspensionSentence + `","details":[{"reason":"TOS_VIOLATION"}]}}`,
+	"usage-verification-required": `{"error":{"code":403,"status":"PERMISSION_DENIED","message":"Verify your account to continue.","details":[{"reason":"VALIDATION_REQUIRED"}]}}`,
+	"usage-subscription-required": `{"error":{"code":403,"message":"SUBSCRIPTION_REQUIRED: this account has no eligible subscription"}}`,
+}
+
 func (a *agent) usage() int {
+	if answer, ok := usageErrors[a.script]; ok {
+		fmt.Println(answer)
+		return 1
+	}
 	switch a.script {
 	case "usage-valid":
 		fmt.Println(`{"quota":{"default-five-hour":{"remaining_fraction":0.88,"reset_in_seconds":9000},"default-weekly":{"remaining_fraction":0.97,"reset_in_seconds":400000}}}`)
@@ -170,10 +203,27 @@ func (a *agent) usage() int {
 	case "usage-garbage":
 		fmt.Println("usage: <<not a report>> ]]{")
 		return 0
+	case "usage-hang":
+		return a.hang()
 	default:
 		fmt.Fprintf(os.Stderr, "fake-agy: no usage output scripted for %q\n", a.script)
 		return 2
 	}
+}
+
+// hang starts one child process (a ten-minute sleep with no standard
+// streams), records its process id, and answers nothing while the child
+// runs. Whoever stops the read must stop both: the program and the process
+// it started.
+func (a *agent) hang() int {
+	child := exec.Command("/bin/sleep", "600") //nolint:gosec // fixed arguments.
+	if err := child.Start(); err != nil {
+		fmt.Fprintln(os.Stderr, "fake-agy: cannot start the child process:", err)
+		return 2
+	}
+	a.record(func(r *report) { r.Children = append(r.Children, child.Process.Pid) })
+	_ = child.Wait()
+	return 3
 }
 
 // claimReport reserves this launch's report file: fake-agy.report for the
@@ -461,7 +511,7 @@ func (a *agent) prompt(m message) {
 	case "quota-error":
 		a.fail(m.ID, -32603, "QUOTA_EXHAUSTED: usage limit reached")
 	case "suspended":
-		a.chunk(sid, "m1", "This service has been disabled in this account for violation of Terms of Service. Please submit an appeal to continue using this product.")
+		a.chunk(sid, "m1", suspensionSentence)
 		end("end_turn")
 	default:
 		a.fail(m.ID, -32603, "fake-agy: no turn scripted for "+a.script)

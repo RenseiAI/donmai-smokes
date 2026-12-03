@@ -16,12 +16,14 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -83,6 +85,7 @@ type fakeAgyReport struct {
 	Cancels      int               `json:"cancels"`
 	Permission   []string          `json:"permission"`
 	Authenticate []string          `json:"authenticate"`
+	Children     []int             `json:"children"`
 }
 
 // installFakeAgy builds the fake program into a fresh directory under the
@@ -474,7 +477,7 @@ func TestFakeAgy_UsageOutput(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.script, func(t *testing.T) {
 			d := installFakeAgy(t, tc.script)
-			out, err := exec.Command(d.program(), "-p", "/usage", "--output-format", "json").Output() //nolint:gosec // the test built it.
+			out, err := exec.Command(d.program(), usageForm...).Output() //nolint:gosec // the test built it.
 			if err != nil {
 				t.Fatalf("run the usage form: %v", err)
 			}
@@ -485,7 +488,7 @@ func TestFakeAgy_UsageOutput(t *testing.T) {
 			}
 			err = json.Unmarshal(out, &parsed)
 			if tc.wantValid {
-				if err != nil || len(parsed.Quota) != 2 || parsed.Quota["default-weekly"].Remaining == 0 {
+				if err != nil || len(parsed.Quota) != 2 || parsed.Quota["default-weekly"].Remaining == 0 || parsed.Quota["default-five-hour"].Remaining == 0 {
 					t.Fatalf("valid usage output did not parse as a report: err=%v out=%s", err, out)
 				}
 				return
@@ -494,6 +497,111 @@ func TestFakeAgy_UsageOutput(t *testing.T) {
 				t.Fatalf("garbage usage output parsed as JSON: %s", out)
 			}
 		})
+	}
+}
+
+// TestFakeAgy_UsageErrorAnswers pins each error answer of the usage form:
+// one JSON error object on standard output and exit status 1, carrying the
+// signal that names the case (the code, the provider's reason or the
+// message).
+func TestFakeAgy_UsageErrorAnswers(t *testing.T) {
+	cases := []struct {
+		script     string
+		wantCode   int
+		wantReason string // a details reason, or ""
+		wantText   string // a substring of the message
+	}{
+		{script: "usage-signin-required", wantCode: -32000, wantText: "Authentication required"},
+		{script: "usage-suspended", wantCode: 403, wantReason: "TOS_VIOLATION", wantText: "disabled in this account for violation of Terms of Service"},
+		{script: "usage-verification-required", wantCode: 403, wantReason: "VALIDATION_REQUIRED", wantText: "Verify your account"},
+		{script: "usage-subscription-required", wantCode: 403, wantText: "SUBSCRIPTION_REQUIRED:"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.script, func(t *testing.T) {
+			d := installFakeAgy(t, tc.script)
+			out, err := exec.Command(d.program(), usageForm...).Output() //nolint:gosec // the test built it.
+			var exit *exec.ExitError
+			if !errors.As(err, &exit) || exit.ExitCode() != 1 {
+				t.Fatalf("exit = %v, want status 1", err)
+			}
+			var answer struct {
+				Error struct {
+					Code    int    `json:"code"`
+					Message string `json:"message"`
+					Details []struct {
+						Reason string `json:"reason"`
+					} `json:"details"`
+				} `json:"error"`
+			}
+			if err := json.Unmarshal(out, &answer); err != nil {
+				t.Fatalf("the answer is not one JSON object: %v\n%s", err, out)
+			}
+			if answer.Error.Code != tc.wantCode || !strings.Contains(answer.Error.Message, tc.wantText) {
+				t.Fatalf("answer = %s, want code %d and a message carrying %q", out, tc.wantCode, tc.wantText)
+			}
+			reason := ""
+			if len(answer.Error.Details) > 0 {
+				reason = answer.Error.Details[0].Reason
+			}
+			if reason != tc.wantReason {
+				t.Fatalf("details reason = %q, want %q", reason, tc.wantReason)
+			}
+			if all := d.reports(t); len(all) != 1 || strings.Join(all[0].Argv, " ") != strings.Join(usageForm, " ") {
+				t.Fatalf("reports = %+v, want one launch in the usage form", all)
+			}
+		})
+	}
+}
+
+// TestFakeAgy_UsageHangStartsAChildAndNeverAnswers: the hung usage case
+// prints nothing, records the one process it started, and is still running
+// after a wait. The test runs it in a process group of its own and kills the
+// group, as a reader at its deadline would, then checks both are gone.
+func TestFakeAgy_UsageHangStartsAChildAndNeverAnswers(t *testing.T) {
+	d := installFakeAgy(t, "usage-hang")
+	cmd := exec.Command(d.program(), usageForm...) //nolint:gosec // the test built it.
+	var out strings.Builder
+	cmd.Stdout = &out
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start the usage form: %v", err)
+	}
+	exited := make(chan error, 1)
+	go func() { exited <- cmd.Wait() }()
+	killGroup := func() { _ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+	t.Cleanup(killGroup)
+
+	var child int
+	deadline := time.Now().Add(20 * time.Second)
+	for child == 0 && time.Now().Before(deadline) {
+		if all := d.reports(t); len(all) == 1 && len(all[0].Children) == 1 {
+			child = all[0].Children[0]
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if child == 0 {
+		t.Fatal("the hung case recorded no child process within 20s")
+	}
+	select {
+	case err := <-exited:
+		t.Fatalf("the hung case exited (%v); want it still running", err)
+	case <-time.After(2 * time.Second):
+	}
+	if out.Len() != 0 {
+		t.Fatalf("the hung case answered %q; want nothing", out.String())
+	}
+	if processGone(child) {
+		t.Fatalf("the child process %d is not running", child)
+	}
+	killGroup()
+	select {
+	case <-exited:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the hung case outlived the kill of its process group")
+	}
+	if !waitProcessGone(child, 10*time.Second) {
+		t.Fatalf("the child process %d outlived the kill of its process group", child)
 	}
 }
 
