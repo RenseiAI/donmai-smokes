@@ -8,7 +8,7 @@ go 1.26.11
 
 require (
 	github.com/RenseiAI/donmai v0.72.26
-	github.com/charmbracelet/x/ansi v0.11.9
+	github.com/charmbracelet/x/ansi v0.12.0
 	github.com/charmbracelet/x/vt v0.1.0
 	github.com/coder/websocket v1.8.15
 	github.com/creack/pty v1.1.24
