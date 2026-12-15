@@ -157,7 +157,7 @@ func setupAntigravityFixture(t *testing.T, name, script string) *antigravityFixt
 	f.daemonSrv = srv
 	f.sessionID = sessionID
 	f.wtParent = t.TempDir()
-	f.home = removableTempDir(t)
+	f.home = afh.RemovableTempDir(t)
 	f.fakeBinDir = fakeBinDir
 	return f
 }

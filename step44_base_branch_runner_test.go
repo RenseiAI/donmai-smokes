@@ -298,7 +298,7 @@ func TestBaseBranchRunnerAndWorktreeAPIs(t *testing.T) {
 	}
 	t.Logf("selected Donmai source=%s base_ref_sha256=%x", sourceDir, sha256.Sum256(sourceBytes))
 	consumer := buildBaseBranchConsumer(t, sourceDir)
-	root := t.TempDir()
+	root := afh.RemovableTempDir(t)
 	runCtx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(runCtx, consumer, root) //nolint:gosec // compiled consumer with private fixture root.

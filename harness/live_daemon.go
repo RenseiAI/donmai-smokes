@@ -70,7 +70,7 @@ func LiveDaemonWithConfig(t *testing.T, daemonYAML string, extraEnv ...string) (
 		t.Fatalf("pick free port: %v", err)
 	}
 
-	home = t.TempDir()
+	home = RemovableTempDir(t)
 
 	// Pre-write daemon.yaml when the caller supplied a non-empty body.
 	// LoadConfig reads <home>/.donmai/daemon.yaml BEFORE the wizard

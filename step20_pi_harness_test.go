@@ -292,7 +292,7 @@ func setupPiHarnessFixture(t *testing.T, testName string, resolvedProfile map[st
 	t.Cleanup(srv.Close)
 
 	wtParent := t.TempDir()
-	home := removableTempDir(t)
+	home := afh.RemovableTempDir(t)
 	fakeBinDir := t.TempDir()
 	writeBackstopGhShimStep20(t, fakeBinDir)
 

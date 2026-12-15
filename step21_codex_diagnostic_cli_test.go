@@ -49,7 +49,7 @@ func TestCodexDiagnosticCLI(t *testing.T) {
 				})
 			}))
 			t.Cleanup(srv.Close)
-			home := t.TempDir()
+			home := afh.RemovableTempDir(t)
 			ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 			defer cancel()
 			cmd := exec.CommandContext(ctx, binary, "--quiet", "agent", "run", "--session-id", sessionID, "--daemon-url", srv.URL, "--worktree-dir", t.TempDir())
