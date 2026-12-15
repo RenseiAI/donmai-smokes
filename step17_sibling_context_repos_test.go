@@ -159,7 +159,7 @@ func TestSiblingContextReposSmoke(t *testing.T) {
 	// parser must trim) and the #<ref> suffix; the third is the bad URL
 	// that must not fail the run.
 	wtParent := t.TempDir()
-	home := t.TempDir()
+	home := afh.RemovableTempDir(t)
 	fakeBinDir := t.TempDir()
 	writeBackstopGhShim(t, fakeBinDir)
 	siblingSpec := "file://" + alphaBare +

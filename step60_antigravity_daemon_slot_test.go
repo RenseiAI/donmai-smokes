@@ -174,7 +174,7 @@ func TestAntigravityDaemonSlot(t *testing.T) {
 
 	newLane := func(t *testing.T, script string) *slotLane {
 		t.Helper()
-		return &slotLane{t: t, binary: binary, agy: copyFakeAgy(t, base, script), home: removableTempDir(t)}
+		return &slotLane{t: t, binary: binary, agy: copyFakeAgy(t, base, script), home: afh.RemovableTempDir(t)}
 	}
 
 	t.Run("start reads nothing; a local scan reads once", func(t *testing.T) {
