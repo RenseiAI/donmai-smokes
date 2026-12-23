@@ -74,6 +74,7 @@ each result line in your report.
 - `harness/liveness.go` — the ledger + `CheckLiveness`; `liveness_test.go`'s `TestMain` reds a run that proved nothing.
 - `harness/build.go` — `BuildBinary`: `go build` from an explicit SourceDir. Prefer `RequireDonmaiBinary`.
 - `harness/live_daemon.go` — `LiveDaemonWithConfig`: spawn + healthz-wait, optional daemon.yaml pre-write.
+- `harness/spawn.go` — `SpawnDaemon`: start any daemon-bearing binary. Register `live.StopOnCleanup(t)`, not `t.Cleanup(live.Stop)`: it fails the test when the daemon did not stop by itself and was killed.
 - `harness/daemon_detect.go` — `DaemonAvailable`: probe daemon reachability.
 - `harness/control_token.go` — the daemon control-token seam. Build live-daemon requests with `LiveDaemon.NewRequest` (required for mutating calls): mutating (non-GET) calls carry the daemon's bearer token when it minted one, GET never does, and a daemon without a token file gets no header. A CLI subprocess whose HOME differs from the daemon's gets the token PATH via `HermeticRunOptions.ControlTokenFile: live.ControlTokenFile()`. Never log the token.
 - `harness/runner.go` — `Runner`: subprocess executor (dry-run, verbose, timeout, binary override).

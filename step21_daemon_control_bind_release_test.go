@@ -245,7 +245,7 @@ func assertDefaultControlLoopback(t *testing.T, binary string) {
 	if err != nil {
 		t.Fatalf("start default loopback daemon: %v\n%s", err, logs.String())
 	}
-	t.Cleanup(live.Stop)
+	live.StopOnCleanup(t)
 	t.Logf("loopback healthy; owned pid=%d executable=%s cwd=%s started=%s", live.Cmd.Process.Pid, binary, home, started.Format(time.RFC3339Nano))
 	live.Stop()
 	if live.Cmd.ProcessState == nil || !live.Cmd.ProcessState.Exited() {

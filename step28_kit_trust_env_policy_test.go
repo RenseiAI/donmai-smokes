@@ -125,7 +125,7 @@ func TestKitTrustEnvPolicyThroughCLI(t *testing.T) {
 			if err != nil {
 				t.Fatalf("start private daemon: %v\n--- daemon log tail ---\n%s", err, logs.String())
 			}
-			t.Cleanup(live.Stop)
+			live.StopOnCleanup(t)
 
 			args := []string{"kit", "install", kitContainmentID, "--source-kind", "git", "--source-url", sourceURL, "--plain"}
 			if tc.override {

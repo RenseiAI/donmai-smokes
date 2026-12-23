@@ -2,6 +2,7 @@ package harness
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -13,8 +14,16 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"testing"
 	"time"
 )
+
+// DefaultStopGraceTimeout is longer than a daemon needs to stop when its
+// drainTimeoutSeconds is 5 and a session still runs: 5 s wait for the session,
+// up to 10 s for it to end after SIGTERM, 3 s to clean up and 0.5 s to close the
+// HTTP server. A daemon killed earlier leaves its session processes behind, and
+// they go on writing in its HOME while the test removes it.
+const DefaultStopGraceTimeout = 20 * time.Second
 
 // SpawnOptions configures SpawnDaemon.
 type SpawnOptions struct {
@@ -55,7 +64,8 @@ type SpawnOptions struct {
 	HealthzTimeout time.Duration
 
 	// StopGraceTimeout caps how long the returned LiveDaemon.Stop waits
-	// after SIGTERM before sending SIGKILL. Zero defaults to 5s.
+	// after SIGTERM before sending SIGKILL. Zero defaults to
+	// DefaultStopGraceTimeout.
 	StopGraceTimeout time.Duration
 }
 
@@ -93,18 +103,40 @@ type LiveDaemon struct {
 	stopOnce sync.Once
 
 	// stopFn performs the underlying SIGTERM/wait/SIGKILL. Captured at
-	// construction; invoked exactly once via stopOnce.Do.
-	stopFn func()
+	// construction; invoked exactly once via stopOnce.Do. It returns an
+	// error when the daemon did not stop on its own.
+	stopFn func() error
+
+	// stopErr is the result of stopFn.
+	stopErr error
 }
 
 // Stop sends SIGTERM and waits up to StopGraceTimeout for a graceful exit,
 // then SIGKILLs if the process is still running. Safe to call multiple
 // times; only the first call performs the underlying stop sequence,
-// subsequent calls are no-ops.
+// subsequent calls are no-ops. StopErr reports whether SIGKILL was needed.
 func (d *LiveDaemon) Stop() {
 	d.stopOnce.Do(func() {
 		if d.stopFn != nil {
-			d.stopFn()
+			d.stopErr = d.stopFn()
+		}
+	})
+}
+
+// StopErr stops the daemon if Stop has not run yet. It returns an error when
+// the daemon did not stop in time and was killed.
+func (d *LiveDaemon) StopErr() error {
+	d.Stop()
+	return d.stopErr
+}
+
+// StopOnCleanup stops the daemon when the test ends and fails the test when the
+// daemon had to be killed, also when the test itself called Stop before.
+func (d *LiveDaemon) StopOnCleanup(t testing.TB) {
+	t.Helper()
+	t.Cleanup(func() {
+		if err := d.StopErr(); err != nil {
+			t.Errorf("stop daemon: %v", err)
 		}
 	})
 }
@@ -190,7 +222,7 @@ func SpawnDaemon(ctx context.Context, opts SpawnOptions) (*LiveDaemon, error) {
 	}
 	stopGrace := opts.StopGraceTimeout
 	if stopGrace <= 0 {
-		stopGrace = 5 * time.Second
+		stopGrace = DefaultStopGraceTimeout
 	}
 
 	// Use a plain exec.Command (not CommandContext) so SIGTERM goes
@@ -219,7 +251,7 @@ func SpawnDaemon(ctx context.Context, opts SpawnOptions) (*LiveDaemon, error) {
 		return nil, fmt.Errorf("start daemon binary %s: %w", opts.Binary, err)
 	}
 
-	stopFn := func() {
+	stopFn := func() error {
 		if cmd.Process != nil {
 			_ = cmd.Process.Signal(syscall.SIGTERM)
 		}
@@ -228,11 +260,17 @@ func SpawnDaemon(ctx context.Context, opts SpawnOptions) (*LiveDaemon, error) {
 		select {
 		case <-done:
 			// graceful exit
+			return nil
 		case <-time.After(stopGrace):
 			if cmd.Process != nil {
 				_ = cmd.Process.Kill()
 			}
 			<-done
+			err := fmt.Errorf("daemon (pid %d) was still running %s after SIGTERM and was killed", cmd.Process.Pid, stopGrace)
+			if tail, ok := opts.LogSink.(fmt.Stringer); ok {
+				err = fmt.Errorf("%w\n--- daemon log tail ---\n%s", err, tail)
+			}
+			return err
 		}
 	}
 
@@ -241,8 +279,7 @@ func SpawnDaemon(ctx context.Context, opts SpawnOptions) (*LiveDaemon, error) {
 	if err := WaitForDaemonHealthz(healthCtx, opts.HealthzBaseURL); err != nil {
 		// One-shot stop on the failure path; the LiveDaemon never escapes
 		// to a caller, so no idempotency wrapper is needed here.
-		stopFn()
-		return nil, fmt.Errorf("daemon /healthz never returned 200: %w", err)
+		return nil, errors.Join(fmt.Errorf("daemon /healthz never returned 200: %w", err), stopFn())
 	}
 
 	// The child sees cmd.Env, or this process's env when that is nil;

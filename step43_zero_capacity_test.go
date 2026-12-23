@@ -261,7 +261,9 @@ func capacityStart(t *testing.T, consumer, yaml string) (*afh.LiveDaemon, string
 		if statsErr == nil {
 			statsErr = capacityWait(live, stats.Capacity.MaxConcurrentSessions, 0)
 		}
-		live.Stop()
+		if err := live.StopErr(); err != nil {
+			t.Errorf("stop public daemon consumer: %v", err)
+		}
 		if statsErr != nil {
 			t.Errorf("fixture reaping unproved; retained root=%s: %v\n%s", root, statsErr, logs.String())
 			return

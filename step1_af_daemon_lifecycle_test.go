@@ -130,7 +130,7 @@ func TestAfDaemonLifecycle(t *testing.T) {
 	})
 
 	// Graceful shutdown — SIGTERM the daemon directly and confirm the
-	// process exits within StopGraceTimeout (default 5s) and the bind
+	// process exits by itself, well within StopGraceTimeout, and the bind
 	// port is released. Runs as the final subtest because it tears
 	// down the daemon; subsequent subtests would have nothing to talk
 	// to.
@@ -143,8 +143,9 @@ func TestAfDaemonLifecycle(t *testing.T) {
 		live.Stop()
 		stopElapsed := time.Since(stopStart)
 
-		// Stop returns once the process is reaped (graceful or SIGKILL'd).
-		// 6s is the default 5s grace + 1s of cushion for the harness.
+		// Stop returns once the process is reaped. A daemon without sessions
+		// has nothing to wait for. One that had to be killed fails the test in
+		// StopOnCleanup.
 		if stopElapsed > 6*time.Second {
 			t.Errorf("daemon graceful shutdown took %s; expected <= 6s\n--- daemon log tail ---\n%s",
 				stopElapsed, logBuf.String())
