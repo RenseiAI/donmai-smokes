@@ -31,7 +31,7 @@ import (
 // daemon.yaml under <home>/.donmai/daemon.yaml with the given content,
 // picks a free port, spawns `donmai daemon run --port <p> --skip-wizard`
 // foreground with isolated HOME + DONMAI_DAEMON_FORCE_STUB=1, waits
-// for /healthz, and registers t.Cleanup(live.Stop). Returns the
+// for /healthz, and registers live.StopOnCleanup. Returns the
 // LiveDaemon, the absolute donmai binary path, the log tail buffer
 // (caller should attach String() to assertion failures for
 // daemon-side context), and the daemon's isolated HOME directory.
@@ -128,7 +128,7 @@ func LiveDaemonWithConfig(t *testing.T, daemonYAML string, extraEnv ...string) (
 	// inside the harness package). Tests that exercise the graceful-
 	// shutdown path explicitly call live.Stop themselves; this Cleanup
 	// can call it again without double-invoking Wait on the same exec.Cmd.
-	t.Cleanup(live.Stop)
+	live.StopOnCleanup(t)
 	t.Logf("donmai daemon up at %s (pid %d, port %d)", live.URL, live.Cmd.Process.Pid, live.Port())
 
 	return live, donmaiBinary, logBuf, home

@@ -3,7 +3,11 @@ package harness
 import (
 	"context"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -24,8 +28,9 @@ func TestLiveDaemon_StopIdempotent(t *testing.T) {
 	d := &LiveDaemon{
 		URL:  "http://127.0.0.1:9999",
 		port: 9999,
-		stopFn: func() {
+		stopFn: func() error {
 			calls.Add(1)
+			return nil
 		},
 	}
 
@@ -47,12 +52,13 @@ func TestLiveDaemon_StopConcurrentIdempotent(t *testing.T) {
 	d := &LiveDaemon{
 		URL:  "http://127.0.0.1:9999",
 		port: 9999,
-		stopFn: func() {
+		stopFn: func() error {
 			// Sleep briefly so concurrent callers actually overlap; otherwise
 			// Go's scheduler can serialize them and the test passes for the
 			// wrong reason.
 			time.Sleep(10 * time.Millisecond)
 			calls.Add(1)
+			return nil
 		},
 	}
 
@@ -70,6 +76,46 @@ func TestLiveDaemon_StopConcurrentIdempotent(t *testing.T) {
 	if got := calls.Load(); got != 1 {
 		t.Errorf("stopFn invoked %d times under %d-way concurrent Stop; want 1",
 			got, goroutines)
+	}
+}
+
+// TestSpawnDaemon_StopReportsKill verifies that a daemon that ends on SIGTERM
+// stops without an error, and that one that does not is killed and reported.
+func TestSpawnDaemon_StopReportsKill(t *testing.T) {
+	for name, tc := range map[string]struct {
+		onTerm string
+		limit  time.Duration
+		killed bool
+	}{
+		"ends on SIGTERM": {onTerm: "exit 0", limit: 30 * time.Second},
+		"ignores SIGTERM": {onTerm: "", limit: 200 * time.Millisecond, killed: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			// The stand-in is healthy once its signal handler is in place.
+			ready := filepath.Join(t.TempDir(), "ready")
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				if _, err := os.Stat(ready); err != nil {
+					w.WriteHeader(http.StatusServiceUnavailable)
+				}
+			}))
+			t.Cleanup(srv.Close)
+			live, err := SpawnDaemon(t.Context(), SpawnOptions{
+				Binary:           "/bin/sh",
+				Args:             []string{"-c", `trap "$1" TERM; : >"$2"; while :; do sleep 0.05; done`, "sh", tc.onTerm, ready},
+				HealthzBaseURL:   srv.URL,
+				StopGraceTimeout: tc.limit,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			live.Stop()
+			if err := live.StopErr(); (err != nil) != tc.killed {
+				t.Fatalf("StopErr() = %v, want a kill reported: %v", err, tc.killed)
+			}
+			if exited := live.Cmd.ProcessState.Exited(); exited == tc.killed {
+				t.Fatalf("daemon exited by itself: %v, want %v", exited, !tc.killed)
+			}
+		})
 	}
 }
 
@@ -176,8 +222,9 @@ func TestSpawnDaemon_PortReflectsURL(t *testing.T) {
 	d := &LiveDaemon{
 		URL:  url,
 		port: parsed,
-		stopFn: func() {
+		stopFn: func() error {
 			// no-op — no real subprocess in this hermetic test
+			return nil
 		},
 	}
 	if got := d.Port(); got != port {

@@ -285,7 +285,7 @@ func TestSpawnDaemon_ResolvesControlTokenFromDaemonEnv(t *testing.T) {
 			if err != nil {
 				t.Fatalf("SpawnDaemon: %v", err)
 			}
-			t.Cleanup(live.Stop)
+			live.StopOnCleanup(t)
 			if live.ControlTokenFile() != tc.wantFile {
 				t.Errorf("ControlTokenFile() = %q, want %q", live.ControlTokenFile(), tc.wantFile)
 			}

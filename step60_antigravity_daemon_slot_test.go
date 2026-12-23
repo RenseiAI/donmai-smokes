@@ -565,7 +565,7 @@ func (l *slotLane) start(yaml string) {
 	if err != nil {
 		l.t.Fatalf("start the daemon: %v\n--- daemon log tail ---\n%s", err, l.logs.String())
 	}
-	l.t.Cleanup(live.Stop)
+	live.StopOnCleanup(l.t)
 	l.daemon = live
 }
 

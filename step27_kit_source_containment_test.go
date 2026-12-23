@@ -104,7 +104,7 @@ func TestKitSourceContainmentThroughCLI(t *testing.T) {
 	if err != nil {
 		t.Fatalf("start isolated daemon: %v\n--- daemon log tail ---\n%s", err, logs.String())
 	}
-	t.Cleanup(live.Stop)
+	live.StopOnCleanup(t)
 
 	runKit := func(args ...string) (string, error) {
 		t.Helper()
