@@ -130,16 +130,7 @@ func TestHostSetupWizardGuidance(t *testing.T) {
 	// The real setup resolver probes the native CLI's version and first-party
 	// login. Reuse the finite external fixture from the whole-runtime smoke;
 	// only its read-only Claude probes are reachable in this setup test.
-	vendorModule := filepath.Join(home, "vendor-module")
-	if err := os.Mkdir(vendorModule, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(vendorModule, "go.mod"), []byte("module private-wizard-vendor\n\ngo 1.26.6\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(vendorModule, "main.go"), []byte(profileVendorSource), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	vendorModule := profileVendorModule(t, home)
 	buildCtx, buildCancel := context.WithTimeout(t.Context(), 90*time.Second)
 	defer buildCancel()
 	vendor := filepath.Join(bin, "vendor-fixture")
