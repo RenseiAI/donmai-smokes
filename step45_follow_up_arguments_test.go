@@ -23,8 +23,9 @@ func checkFollowUpArguments(start, followUp []string, sessionID string) error {
 		switch flag := start[i]; {
 		case flag == "--name" || flag == "--session-id":
 			i++
-		case flag == "--permission-mode" && i+1 < len(start) && start[i+1] == "bypassPermissions":
-			// The same mode as --dangerously-skip-permissions, which stays in want.
+		case flag == "--permission-mode" && i+1 < len(start) && start[i+1] == "bypassPermissions" &&
+			slices.Contains(start, "--dangerously-skip-permissions"):
+			// Both name the same mode, and --dangerously-skip-permissions stays in want.
 			i++
 		default:
 			want = append(want, flag)

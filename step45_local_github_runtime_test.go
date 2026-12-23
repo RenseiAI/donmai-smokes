@@ -939,6 +939,7 @@ func TestCheckFollowUpArguments(t *testing.T) {
 		"resumes another session":     {start, with("--resume", "other"), "--resume"},
 		"adds an argument":            {start, append(slices.Clone(followUp), "--add-dir", "/other"), "did not start with"},
 		"started without a limit":     {without(start, "--disallowedTools", 2), without(followUp, "--disallowedTools", 2), "without a tool limit"},
+		"only permission mode lost":   {without(start, "--dangerously-skip-permissions", 1), without(followUp, "--dangerously-skip-permissions", 1), "--permission-mode"},
 		"other permission mode lost":  {append(slices.Clone(start), "--permission-mode", "plan"), followUp, "--permission-mode"},
 	} {
 		t.Run(name, func(t *testing.T) {
