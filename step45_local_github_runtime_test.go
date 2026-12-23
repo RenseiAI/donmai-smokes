@@ -13,6 +13,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	_ "embed"
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
@@ -26,6 +27,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -45,12 +47,38 @@ func git(dir string,args ...string)string{c:=exec.Command("git",append([]string{
 func api(method,path string,body any)map[string]any{var b bytes.Buffer;if body!=nil{if e:=json.NewEncoder(&b).Encode(body);e!=nil{panic(e)}};r,e:=http.NewRequest(method,"https://api.github.com"+path,&b);if e!=nil{panic(e)};r.Header.Set("Authorization","Bearer "+os.Getenv("GITHUB_TOKEN"));r.Header.Set("Content-Type","application/json");c:=&http.Client{Timeout:5*time.Second};resp,e:=c.Do(r);if e!=nil{panic(e)};defer resp.Body.Close();raw,e:=io.ReadAll(io.LimitReader(resp.Body,1<<20));if e!=nil||resp.StatusCode!=200&&resp.StatusCode!=201{panic(fmt.Sprintf("fixture external API status %d: %s",resp.StatusCode,raw))};var v map[string]any;if e=json.Unmarshal(raw,&v);e!=nil{panic(e)};return v}
 func gh(){a:=os.Args[1:];record(map[string]any{"kind":"gh","args":a});if len(a)<2||a[0]!="pr"{panic("unexpected external gh operation")};switch a[1]{case "create":head,base:="","";for i:=2;i+1<len(a);i++{switch a[i]{case "--head":head=a[i+1];case "--base":base=a[i+1]}};if head==""||base!="release/next"{panic("PR does not name exact session head and configured base")};v:=api("POST","/repos/example/project/pulls",map[string]any{"head":head,"base":base});fmt.Println(v["html_url"]);case "view":if len(a)<3||a[2]!="https://github.com/example/project/pull/101"{panic("unexpected PR readback")};v:=api("GET","/repos/example/project/pulls/101",nil);h:=v["head"].(map[string]any);b:=v["base"].(map[string]any);_ = json.NewEncoder(os.Stdout).Encode(map[string]any{"number":101,"url":v["html_url"],"headRefName":h["ref"],"baseRefName":b["ref"]});default:panic("unexpected external gh verb")}}
 func workerContract(a []string)bool{if len(a)<3||a[1]!="agent"||a[2]!="run"{return false};local,contracts:=false,0;version:="";for i:=3;i<len(a);i++{switch{case a[i]=="--local-runtime":local=true;case a[i]=="--local-runtime=true":local=true;case strings.HasPrefix(a[i],"--local-runtime="):return false;case a[i]=="--local-runtime-contract":if i+1>=len(a){return false};i++;contracts++;version=a[i];case strings.HasPrefix(a[i],"--local-runtime-contract="):contracts++;version=strings.TrimPrefix(a[i],"--local-runtime-contract=")}};return local&&contracts==1&&version=="local/v2"}
-type nativeSession struct{ID string;CWD string;Branch string;Head string}
-func resumeNative(a []string,cwd,workerSHA string,workerPID int)bool{resume:=false;for _,arg:=range a{if arg=="--resume"||strings.HasPrefix(arg,"--resume="){resume=true}};if !resume{return false};want:=[]string{"-p","--output-format","stream-json","--verbose","--dangerously-skip-permissions","--resume","synthetic-native-stream"};if strings.Join(a,"\x00")!=strings.Join(want,"\x00"){record(map[string]any{"kind":"failure-stage","stage":"resume-flags","ok":false});panic("resume protocol flags or session identity mismatch")};raw,e:=os.ReadFile(filepath.Join(root(),"native-session.json"));if e!=nil{panic("resume has no persisted initial native session")};var saved nativeSession;if e=json.Unmarshal(raw,&saved);e!=nil{panic("invalid private native session")};branch,head:=git(cwd,"symbolic-ref","--quiet","HEAD"),git(cwd,"rev-parse","HEAD");if saved.ID!=want[6]||saved.CWD!=cwd||saved.Branch!=branch||saved.Head==""{record(map[string]any{"kind":"failure-stage","stage":"resume-session","ok":false});panic("resume changed owned native session identity")};if head!=saved.Head{git(cwd,"merge-base","--is-ancestor",saved.Head,head)};prompt,e:=io.ReadAll(io.LimitReader(os.Stdin,(1<<20)+1));if e!=nil||len(prompt)>1<<20||len(bytes.TrimSpace(prompt))==0{record(map[string]any{"kind":"failure-stage","stage":"resume-stdin","ok":false});panic("resume requires finite nonempty stdin prompt")};record(map[string]any{"kind":"resume","worker_sha256":workerSHA,"worker_pid":workerPID,"same_session":true,"same_cwd":true,"same_branch":true,"head_descends":true});fmt.Println("{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"synthetic-native-stream\"}");fmt.Println("{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"WORK_RESULT:passed\\n\"}]}}");fmt.Println("{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"num_turns\":1}");return true}
-func claude(){a:=os.Args[1:];if len(a)==1&&a[0]=="--version"{record(map[string]any{"kind":"version"});fmt.Println("2.1.197 (Claude Code)");return};if len(a)==3&&a[0]=="auth"&&a[1]=="status"&&a[2]=="--json"{record(map[string]any{"kind":"login"});fmt.Println("{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"apiProvider\":\"firstParty\"}");return};record(map[string]any{"kind":"spawn-enter","pid":os.Getpid(),"ppid":os.Getppid()});joined:=strings.Join(a," ");isResume:=false;for _,arg:=range a{if arg=="--resume"||strings.HasPrefix(arg,"--resume="){isResume=true}};if !isResume&&(!strings.Contains(joined,"stream-json")||!strings.Contains(joined,"claude-sonnet-5")){record(map[string]any{"kind":"failure-stage","stage":"native-argv-model","ok":false});panic("native protocol missing actual adapted model/output arguments")};cwd,e:=os.Getwd();if e!=nil{record(map[string]any{"kind":"failure-stage","stage":"cwd","ok":false});panic(e)};if !strings.HasPrefix(cwd,filepath.Join(root(),"home",".donmai","worktrees")+string(os.PathSeparator)){record(map[string]any{"kind":"failure-stage","stage":"cwd-boundary","ok":false});panic("native work is not in private owned worktree")};parent:=os.Getppid();f,e:=os.Open("/proc/"+strconv.Itoa(parent)+"/exe");if e!=nil{record(map[string]any{"kind":"failure-stage","stage":"proc-parent-exe","ok":false});panic(e)};h:=sha256.New();if _,e=io.Copy(h,f);e!=nil{record(map[string]any{"kind":"failure-stage","stage":"proc-parent-exe-read","ok":false});panic(e)};_ = f.Close();cmd,e:=os.ReadFile("/proc/"+strconv.Itoa(parent)+"/cmdline");if e!=nil{record(map[string]any{"kind":"failure-stage","stage":"proc-parent-workerflags-read","ok":false});panic(e)};workerArgs:=strings.Split(strings.TrimRight(string(cmd),"\x00"),"\x00");if !workerContract(workerArgs){record(map[string]any{"kind":"failure-stage","stage":"proc-parent-workerflags","ok":false});panic("native parent is not shipped local/v2 worker")};if resumeNative(a,cwd,fmt.Sprintf("%x",h.Sum(nil)),parent){return};record(map[string]any{"kind":"stream","pid":os.Getpid(),"worker_pid":parent,"worker_command":"agent/run","worker_transport":"local/v2","worker_sha256":fmt.Sprintf("%x",h.Sum(nil)),"cwd":cwd,"head":git(cwd,"rev-parse","HEAD"),"branch":git(cwd,"symbolic-ref","--quiet","HEAD"),"adapted_native_stream":true});fmt.Println("{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"synthetic-native-stream\"}");deadline:=time.Now().Add(40*time.Second);for{if _,e=os.Stat(filepath.Join(root(),"release-native"));e==nil{break};if time.Now().After(deadline){panic("finite native release was not received")};time.Sleep(20*time.Millisecond)};if e=os.WriteFile(filepath.Join(cwd,"profile-proof.txt"),[]byte("private native-protocol work\n"),0600);e!=nil{panic(e)};saved,e:=json.Marshal(nativeSession{ID:"synthetic-native-stream",CWD:cwd,Branch:git(cwd,"symbolic-ref","--quiet","HEAD"),Head:git(cwd,"rev-parse","HEAD")});if e!=nil{panic(e)};if e=os.WriteFile(filepath.Join(root(),"native-session.json"),saved,0600);e!=nil{panic(e)};fmt.Println("{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"WORK_RESULT:passed\\n\"}]}}");fmt.Println("{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"num_turns\":1}")}
+type nativeSession struct{ID string;CWD string;Branch string;Head string;Args []string}
+func resumeNative(a []string,cwd,workerSHA string,workerPID int)bool{resume:=false;for _,arg:=range a{if arg=="--resume"||strings.HasPrefix(arg,"--resume="){resume=true}};if !resume{return false};raw,e:=os.ReadFile(filepath.Join(root(),"native-session.json"));if e!=nil{panic("resume has no persisted initial native session")};var saved nativeSession;if e=json.Unmarshal(raw,&saved);e!=nil{panic("invalid private native session")};if e=checkFollowUpArguments(saved.Args,a,saved.ID);e!=nil{record(map[string]any{"kind":"failure-stage","stage":"resume-flags","ok":false});panic(e)};branch,head:=git(cwd,"symbolic-ref","--quiet","HEAD"),git(cwd,"rev-parse","HEAD");if saved.CWD!=cwd||saved.Branch!=branch||saved.Head==""{record(map[string]any{"kind":"failure-stage","stage":"resume-session","ok":false});panic("resume changed owned native session identity")};if head!=saved.Head{git(cwd,"merge-base","--is-ancestor",saved.Head,head)};prompt,e:=io.ReadAll(io.LimitReader(os.Stdin,(1<<20)+1));if e!=nil||len(prompt)>1<<20||len(bytes.TrimSpace(prompt))==0{record(map[string]any{"kind":"failure-stage","stage":"resume-stdin","ok":false});panic("resume requires finite nonempty stdin prompt")};record(map[string]any{"kind":"resume","worker_sha256":workerSHA,"worker_pid":workerPID,"same_session":true,"same_cwd":true,"same_branch":true,"head_descends":true});fmt.Println("{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"synthetic-native-stream\"}");fmt.Println("{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"WORK_RESULT:passed\\n\"}]}}");fmt.Println("{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"num_turns\":1}");return true}
+func claude(){a:=os.Args[1:];if len(a)==1&&a[0]=="--version"{record(map[string]any{"kind":"version"});fmt.Println("2.1.197 (Claude Code)");return};if len(a)==3&&a[0]=="auth"&&a[1]=="status"&&a[2]=="--json"{record(map[string]any{"kind":"login"});fmt.Println("{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"apiProvider\":\"firstParty\"}");return};record(map[string]any{"kind":"spawn-enter","pid":os.Getpid(),"ppid":os.Getppid()});joined:=strings.Join(a," ");isResume:=false;for _,arg:=range a{if arg=="--resume"||strings.HasPrefix(arg,"--resume="){isResume=true}};if !isResume&&(!strings.Contains(joined,"stream-json")||!strings.Contains(joined,"claude-sonnet-5")){record(map[string]any{"kind":"failure-stage","stage":"native-argv-model","ok":false});panic("native protocol missing actual adapted model/output arguments")};cwd,e:=os.Getwd();if e!=nil{record(map[string]any{"kind":"failure-stage","stage":"cwd","ok":false});panic(e)};if !strings.HasPrefix(cwd,filepath.Join(root(),"home",".donmai","worktrees")+string(os.PathSeparator)){record(map[string]any{"kind":"failure-stage","stage":"cwd-boundary","ok":false});panic("native work is not in private owned worktree")};parent:=os.Getppid();f,e:=os.Open("/proc/"+strconv.Itoa(parent)+"/exe");if e!=nil{record(map[string]any{"kind":"failure-stage","stage":"proc-parent-exe","ok":false});panic(e)};h:=sha256.New();if _,e=io.Copy(h,f);e!=nil{record(map[string]any{"kind":"failure-stage","stage":"proc-parent-exe-read","ok":false});panic(e)};_ = f.Close();cmd,e:=os.ReadFile("/proc/"+strconv.Itoa(parent)+"/cmdline");if e!=nil{record(map[string]any{"kind":"failure-stage","stage":"proc-parent-workerflags-read","ok":false});panic(e)};workerArgs:=strings.Split(strings.TrimRight(string(cmd),"\x00"),"\x00");if !workerContract(workerArgs){record(map[string]any{"kind":"failure-stage","stage":"proc-parent-workerflags","ok":false});panic("native parent is not shipped local/v2 worker")};if resumeNative(a,cwd,fmt.Sprintf("%x",h.Sum(nil)),parent){return};record(map[string]any{"kind":"stream","pid":os.Getpid(),"worker_pid":parent,"worker_command":"agent/run","worker_transport":"local/v2","worker_sha256":fmt.Sprintf("%x",h.Sum(nil)),"cwd":cwd,"head":git(cwd,"rev-parse","HEAD"),"branch":git(cwd,"symbolic-ref","--quiet","HEAD"),"adapted_native_stream":true});fmt.Println("{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"synthetic-native-stream\"}");deadline:=time.Now().Add(40*time.Second);for{if _,e=os.Stat(filepath.Join(root(),"release-native"));e==nil{break};if time.Now().After(deadline){panic("finite native release was not received")};time.Sleep(20*time.Millisecond)};if e=os.WriteFile(filepath.Join(cwd,"profile-proof.txt"),[]byte("private native-protocol work\n"),0600);e!=nil{panic(e)};saved,e:=json.Marshal(nativeSession{ID:"synthetic-native-stream",CWD:cwd,Branch:git(cwd,"symbolic-ref","--quiet","HEAD"),Head:git(cwd,"rev-parse","HEAD"),Args:a});if e!=nil{panic(e)};if e=os.WriteFile(filepath.Join(root(),"native-session.json"),saved,0600);e!=nil{panic(e)};fmt.Println("{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"WORK_RESULT:passed\\n\"}]}}");fmt.Println("{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"num_turns\":1}")}
 func main(){switch filepath.Base(os.Args[0]){case "claude":claude();case "gh":gh();default:panic("unknown external fixture identity")}}
 `
 )
+
+// followUpArgumentsSource is compiled into the fake CLI, so the smoke and
+// TestCheckFollowUpArguments use the same check.
+//
+//go:embed step45_follow_up_arguments_test.go
+var followUpArgumentsSource string
+
+// profileVendorModule writes the source of the fake external CLIs under root
+// and returns its directory.
+func profileVendorModule(t *testing.T, root string) string {
+	t.Helper()
+	dir := filepath.Join(root, "vendor-module")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for name, source := range map[string]string{
+		"go.mod":                 "module private-profile-vendor\n\ngo 1.26.6\n",
+		"main.go":                profileVendorSource,
+		"follow_up_arguments.go": strings.Replace(followUpArgumentsSource, "package smokes\n", "package main\n", 1),
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(source), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return dir
+}
 
 type profileGitHub struct {
 	mu              sync.Mutex
@@ -873,6 +901,61 @@ func profileProjection(t *testing.T, ctx context.Context, client *http.Client, o
 	return projection
 }
 
+func TestCheckFollowUpArguments(t *testing.T) {
+	const session = "native-session"
+	start := []string{
+		"-p", "--output-format", "stream-json", "--verbose", "--dangerously-skip-permissions",
+		"--name", "example", "--add-dir", "/work", "--session-id", "owned", "--model", "example-model",
+		"--max-turns", "5", "--permission-mode", "bypassPermissions",
+		"--allowedTools", "Read", "--disallowedTools", "Bash,Write", "--mcp-config", "{}", "--strict-mcp-config",
+	}
+	followUp := []string{
+		"-p", "--output-format", "stream-json", "--verbose", "--dangerously-skip-permissions",
+		"--add-dir", "/work", "--model", "example-model", "--max-turns", "5",
+		"--allowedTools", "Read", "--disallowedTools", "Bash,Write", "--mcp-config", "{}", "--strict-mcp-config",
+		"--resume", session,
+	}
+	without := func(args []string, flag string, size int) []string {
+		at := slices.Index(args, flag)
+		return slices.Delete(slices.Clone(args), at, at+size)
+	}
+	with := func(flag, value string) []string {
+		args := slices.Clone(followUp)
+		args[slices.Index(args, flag)+1] = value
+		return args
+	}
+	for name, tc := range map[string]struct {
+		start, followUp []string
+		want            string
+	}{
+		"repeats the start arguments": {start, followUp, ""},
+		"no arguments of the session": {start, []string{"-p", "--output-format", "stream-json", "--verbose", "--dangerously-skip-permissions", "--resume", session}, "--add-dir"},
+		"drops the deny list":         {start, without(followUp, "--disallowedTools", 2), "--disallowedTools"},
+		"drops the allow list":        {start, without(followUp, "--allowedTools", 2), "--allowedTools"},
+		"drops the turn cap":          {start, without(followUp, "--max-turns", 2), "--max-turns"},
+		"drops strict servers":        {start, without(followUp, "--strict-mcp-config", 1), "--strict-mcp-config"},
+		"shortens the deny list":      {start, with("--disallowedTools", "Bash"), "--disallowedTools"},
+		"widens the allow list":       {start, with("--allowedTools", "Edit,Read"), "--allowedTools"},
+		"resumes another session":     {start, with("--resume", "other"), "--resume"},
+		"adds an argument":            {start, append(slices.Clone(followUp), "--add-dir", "/other"), "did not start with"},
+		"started without a limit":     {without(start, "--disallowedTools", 2), without(followUp, "--disallowedTools", 2), "without a tool limit"},
+		"other permission mode lost":  {append(slices.Clone(start), "--permission-mode", "plan"), followUp, "--permission-mode"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			err := checkFollowUpArguments(tc.start, tc.followUp, session)
+			if tc.want == "" {
+				if err != nil {
+					t.Fatalf("correct follow-up was refused: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("error = %v, want one that names %q", err, tc.want)
+			}
+		})
+	}
+}
+
 func TestLocalGitHubWholeRuntime(t *testing.T) {
 	afh.SkipIfShort(t, "compiled whole local runtime smoke")
 	afh.SkipIfKnob(t, "DONMAI_SMOKES_SKIP_LIVE_DAEMON", "foreground local runtime smoke")
@@ -898,16 +981,7 @@ func TestLocalGitHubWholeRuntime(t *testing.T) {
 	if err := os.MkdirAll(home, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	vendorModule := filepath.Join(root, "vendor-module")
-	if err := os.MkdirAll(vendorModule, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(vendorModule, "go.mod"), []byte("module private-profile-vendor\n\ngo 1.26.6\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(vendorModule, "main.go"), []byte(profileVendorSource), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	vendorModule := profileVendorModule(t, root)
 	vendor := filepath.Join(bin, "vendor-fixture")
 	build := exec.CommandContext(ctx, "go", "build", "-o", vendor, ".")
 	build.Dir = vendorModule
