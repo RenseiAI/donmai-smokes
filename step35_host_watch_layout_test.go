@@ -17,7 +17,7 @@ import (
 	"testing"
 	"time"
 
-	vt "github.com/charmbracelet/x/vt"
+	"charm.land/cvt"
 	"github.com/creack/pty"
 
 	afh "github.com/RenseiAI/donmai-smokes/harness"
@@ -59,7 +59,7 @@ func (c *watchCapture) snapshot() []byte {
 // rather than a hand-rolled cursor model, which silently ignores them and
 // reads the screen as it was before the scroll.
 func watchScreen(raw []byte, columns int) []string {
-	terminal := vt.NewEmulator(columns, watchRows)
+	terminal := cvt.NewEmulator(columns, watchRows)
 	readerDone := make(chan struct{})
 	go func() {
 		_, _ = io.Copy(io.Discard, terminal)
@@ -79,11 +79,9 @@ func watchScreen(raw []byte, columns int) []string {
 		}
 		lines[row] = strings.TrimRight(line.String(), " ")
 	}
-	// Read and Close in this dependency share an unsynchronized closed flag.
-	// Stop the pipe reader first, then close the now-single-owner emulator.
-	_ = terminal.InputPipe().(io.Closer).Close()
-	<-readerDone
+	// Close ends the reader.
 	_ = terminal.Close()
+	<-readerDone
 	return lines
 }
 
