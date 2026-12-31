@@ -332,12 +332,13 @@ func TestZeroCapacityStartupAndCLI(t *testing.T) {
 		checkAnchors                  bool
 		wantObserver                  int
 		capacityAnchor, defaultAnchor string
-		refusal                       string // the save would change this other value
+		refusal                       string // a shared value in the edited section is refused
 	}{
 		{name: "cli-positive-to-zero", yaml: "capacity: {maxConcurrentSessions: 3}\n"},
 		{name: "cli-omitted-to-zero"},
-		{name: "cli-local-scalar-anchor", yaml: "capacity:\n  maxConcurrentSessions: &limit 3\nobserver: *limit\n", refusal: "observer would change"},
-		{name: "cli-external-scalar-anchor", yaml: "defaultLimit: &limit 3\ncapacity:\n  maxConcurrentSessions: *limit\nobserver: *limit\n", checkAnchors: true, wantObserver: 3, defaultAnchor: "limit"},
+		{name: "cli-local-scalar-anchor", yaml: "capacity:\n  maxConcurrentSessions: &limit 3\nobserver: *limit\n", refusal: "capacity: please write this entry out"},
+		{name: "cli-external-scalar-anchor", yaml: "defaultLimit: &limit 3\ncapacity:\n  maxConcurrentSessions: *limit\nobserver: *limit\n", refusal: "capacity: please write this entry out"},
+		{name: "cli-anchor-elsewhere", yaml: "defaultLimit: &limit 3\nobserver: *limit\ncapacity:\n  maxConcurrentSessions: 3\n", checkAnchors: true, wantObserver: 3, defaultAnchor: "limit"},
 	} {
 		t.Run(fixture.name, func(t *testing.T) {
 			live, path, root := capacityStart(t, consumer, capacityBaseYAML+fixture.yaml)
