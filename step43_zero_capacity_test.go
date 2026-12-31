@@ -332,10 +332,11 @@ func TestZeroCapacityStartupAndCLI(t *testing.T) {
 		checkAnchors                  bool
 		wantObserver                  int
 		capacityAnchor, defaultAnchor string
+		refusal                       string // the save would change this other value
 	}{
 		{name: "cli-positive-to-zero", yaml: "capacity: {maxConcurrentSessions: 3}\n"},
 		{name: "cli-omitted-to-zero"},
-		{name: "cli-local-scalar-anchor", yaml: "capacity:\n  maxConcurrentSessions: &limit 3\nobserver: *limit\n", checkAnchors: true, wantObserver: 0, capacityAnchor: "limit"},
+		{name: "cli-local-scalar-anchor", yaml: "capacity:\n  maxConcurrentSessions: &limit 3\nobserver: *limit\n", refusal: "observer would change"},
 		{name: "cli-external-scalar-anchor", yaml: "defaultLimit: &limit 3\ncapacity:\n  maxConcurrentSessions: *limit\nobserver: *limit\n", checkAnchors: true, wantObserver: 3, defaultAnchor: "limit"},
 	} {
 		t.Run(fixture.name, func(t *testing.T) {
@@ -343,6 +344,19 @@ func TestZeroCapacityStartupAndCLI(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 			defer cancel()
 			out, err := afh.RunHermeticAgainstDaemon(ctx, afh.HermeticRunOptions{Binary: binary, Args: []string{"host", "set", "capacity.maxConcurrentSessions", "0", "--config", path, "--host", "127.0.0.1", "--port", strconv.Itoa(live.Port())}, HomeDir: root, DaemonURLEnvVar: "DONMAI_DAEMON_URL", DaemonURL: live.URL, ControlTokenFile: live.ControlTokenFile()})
+			if fixture.refusal != "" {
+				if err == nil || !strings.Contains(out, fixture.refusal) {
+					t.Fatalf("compiled host set = %v %s, want a refusal containing %q", err, out, fixture.refusal)
+				}
+				raw, err := os.ReadFile(path)
+				if err != nil || string(raw) != capacityBaseYAML+fixture.yaml {
+					t.Fatalf("a refused host set changed the file: %v\n%s", err, raw)
+				}
+				if err := capacityWait(live, 3, 0); err != nil {
+					t.Fatalf("a refused host set changed the running limit: %v", err)
+				}
+				return
+			}
 			if err != nil {
 				t.Fatalf("compiled host set: %v %s", err, out)
 			}
