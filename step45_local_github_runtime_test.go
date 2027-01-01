@@ -347,8 +347,13 @@ func profileSetup(t *testing.T, binary, root string, env []string, rerun bool) s
 	if err != nil {
 		t.Fatalf("actual PTY setup (rerun=%v): %v: %s", rerun, err, raw)
 	}
-	if !strings.Contains(string(raw), "Setup complete.") {
-		t.Fatalf("real wizard did not finish: %s", raw)
+	finished := "Setup complete. Config written to "
+	if rerun {
+		// Every answer keeps what is there, so the file is not written again.
+		finished = "Setup complete: nothing changed."
+	}
+	if !strings.Contains(string(raw), finished) {
+		t.Fatalf("real wizard (rerun=%v) did not print %q: %s", rerun, finished, raw)
 	}
 	return string(raw)
 }
